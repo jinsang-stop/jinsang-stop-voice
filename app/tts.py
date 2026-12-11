@@ -49,6 +49,114 @@ class SynthesisResult:
     sample_rate: int
 
 
+#: 감정 표현용 조절 범위 — 이 밖이면 사람 목소리로 들리지 않는다
+MAX_PITCH_SEMITONES = 12.0
+MAX_GAIN_DB = 12.0
+#: 음색(포먼트) 비율 범위 — 0.75면 굵고 큰 체구, 1.25면 가늘고 작은 체구처럼 들린다
+MIN_FORMANT_SHIFT = 0.75
+MAX_FORMANT_SHIFT = 1.25
+#: 음량을 키운 뒤 넘지 않게 맞추는 최대 진폭
+PEAK_LIMIT = 0.97
+
+#: 포먼트 이동용 STFT 설정 — 44.1kHz에서 창 46ms·홉 5.8ms
+_N_FFT = 2048
+_HOP = 256
+#: 스펙트럼 포락선을 얻는 켑스트럼 차수. 목소리 기본 주파수(남성 ~100Hz → 441샘플)보다
+#: 훨씬 낮은 쿼프런시만 남겨 하모닉스 결은 버리고 성도(포먼트) 모양만 남긴다.
+_ENVELOPE_CEPSTRUM = 40
+
+
+def _spectral_envelope(크기: np.ndarray) -> np.ndarray:
+    """프레임별 스펙트럼 포락선 — 켑스트럼을 낮은 차수만 남겨 부드럽게 만든다."""
+    로그 = np.log(np.maximum(크기, 1e-8))
+    켑스트럼 = np.fft.irfft(로그, axis=0)
+    켑스트럼[_ENVELOPE_CEPSTRUM:-_ENVELOPE_CEPSTRUM + 1 or None] = 0.0
+    return np.exp(np.fft.rfft(켑스트럼, axis=0).real[: 크기.shape[0]])
+
+
+def shift_formants(파형: np.ndarray, ratio: float) -> np.ndarray:
+    """음높이는 그대로 두고 포먼트(음색)만 ratio배로 옮긴다.
+
+    프레임마다 크기 스펙트럼을 포락선(성도)과 미세 구조(성대 진동)로 나누고, 포락선만 주파수 축으로
+    늘이거나 줄인 뒤 다시 곱한다. 위상은 원래 것을 쓴다. 같은 화자 하나로 체구·나이가 다른 사람처럼
+    들리게 하는 데 쓴다.
+    """
+    import librosa
+
+    if abs(ratio - 1.0) < 1e-3 or 파형.size < _N_FFT:
+        return 파형
+    스펙트럼 = librosa.stft(파형, n_fft=_N_FFT, hop_length=_HOP)
+    크기 = np.abs(스펙트럼)
+    포락선 = _spectral_envelope(크기)
+    미세구조 = 크기 / np.maximum(포락선, 1e-8)
+
+    # 새 포락선(f) = 원래 포락선(f / ratio) — 빈 사이를 선형 보간한다
+    빈 = np.arange(크기.shape[0], dtype=np.float64)
+    원래위치 = 빈 / ratio
+    아래 = np.clip(np.floor(원래위치).astype(int), 0, 크기.shape[0] - 1)
+    위 = np.clip(아래 + 1, 0, 크기.shape[0] - 1)
+    비율 = (원래위치 - np.floor(원래위치))[:, None]
+    새포락선 = 포락선[아래] * (1 - 비율) + 포락선[위] * 비율
+    # 원래 범위를 벗어난 고역은 원래 포락선의 끝값으로 채우지 않고 줄인다(쇳소리 방지)
+    새포락선[원래위치 > 크기.shape[0] - 1] *= 0.1
+
+    결과 = librosa.istft(
+        미세구조 * 새포락선 * np.exp(1j * np.angle(스펙트럼)), hop_length=_HOP, length=len(파형)
+    )
+    return 결과.astype(np.float32)
+
+
+def apply_style(
+    파형: np.ndarray,
+    sample_rate: int,
+    pitch_semitones: float,
+    gain_db: float,
+    formant_shift: float | None = None,
+) -> np.ndarray:
+    """합성한 파형에 음높이·음색·음량을 입힌다 — 캐릭터 목소리와 감정 표현.
+
+    MeloTTS 한국어 모델은 화자가 하나뿐이고 감정 조절값이 없으므로 합성 뒤에 바꾼다.
+    음높이는 길이를 유지한 채 옮긴다(위상 보코더). 위상 보코더는 포먼트까지 같이 옮기므로,
+    `formant_shift`를 주면 음높이를 옮긴 뒤 포먼트를 **원래 목소리 기준** 그 비율로 다시 맞춘다
+    (음높이만 낮춘 '늘어진 테이프' 소리 대신 실제로 체구가 큰 사람 소리가 난다).
+    주지 않으면 포먼트는 음높이를 따라간다(이전 동작).
+    음량을 키워도 잘리지 않도록 최대 진폭을 맞춘다.
+    """
+    배열 = np.asarray(파형, dtype=np.float32)
+    if pitch_semitones:
+        import librosa  # MeloTTS가 이미 끌고 오는 의존성이다
+
+        배열 = librosa.effects.pitch_shift(배열, sr=sample_rate, n_steps=float(pitch_semitones))
+    if formant_shift is not None:
+        # 위상 보코더가 이미 옮긴 만큼을 빼고 남은 비율만 옮긴다
+        이미옮긴비율 = 2 ** (float(pitch_semitones) / 12)
+        배열 = shift_formants(배열, float(formant_shift) / 이미옮긴비율)
+    if gain_db:
+        배열 = 배열 * float(10 ** (gain_db / 20))
+    peak = float(np.max(np.abs(배열))) if 배열.size else 0.0
+    if peak > PEAK_LIMIT:
+        배열 = 배열 * (PEAK_LIMIT / peak)
+    return 배열.astype(np.float32)
+
+
+#: 억양 폭 기본값 — MeloTTS 기본 잡음값(sdp 0.2·noise 0.6·noise_w 0.8)과 같아지는 값
+DEFAULT_INTONATION = 0.5
+
+
+def prosody_params(intonation: float) -> dict[str, float]:
+    """억양 폭(0~1)을 MeloTTS 잡음값으로 바꾼다.
+
+    잡음값이 클수록 음높이 곡선과 박자가 크게 흔들려 들뜨고 격앙된 말투가 되고, 작을수록 평탄하고
+    차분해진다. 0.5는 MeloTTS 기본값 그대로다.
+    """
+    i = min(max(float(intonation), 0.0), 1.0)
+    return {
+        "sdp_ratio": round(min(max(0.8 * i - 0.2, 0.0), 1.0), 3),
+        "noise_scale": round(0.3 + 0.6 * i, 3),
+        "noise_scale_w": round(0.4 + 0.8 * i, 3),
+    }
+
+
 def _to_wav(파형: np.ndarray, sample_rate: int) -> bytes:
     """float 파형을 16비트 PCM WAV 바이트로 포장한다. 디스크를 거치지 않는다."""
     # MeloTTS는 -1.0~1.0 범위의 float32를 준다. 범위를 벗어난 값은 잘라내야
@@ -119,8 +227,19 @@ class Synthesizer:
                 # 예열 실패로 기동을 막지는 않는다. 헬스 체크가 판단할 몫이다.
                 logger.warning("합성 예열 실패 — 계속 진행한다: %s", exc)
 
-    def synthesize(self, text: str, speed: float = 1.0) -> SynthesisResult:
-        """한국어 텍스트를 WAV 바이트로 합성한다."""
+    def synthesize(
+        self,
+        text: str,
+        speed: float = 1.0,
+        pitch_semitones: float = 0.0,
+        gain_db: float = 0.0,
+        formant_shift: float | None = None,
+        intonation: float = DEFAULT_INTONATION,
+    ) -> SynthesisResult:
+        """한국어 텍스트를 WAV 바이트로 합성한다.
+
+        억양 폭은 합성 중에(MeloTTS 잡음값), 음높이·음색·음량은 합성 뒤에 입힌다.
+        """
         if self._model is None:
             raise RuntimeError("모델이 아직 로딩되지 않았다")
 
@@ -133,13 +252,19 @@ class Synthesizer:
                     # 출력 경로를 주지 않으면 파일을 쓰지 않고 배열을 돌려준다(ADR-0006).
                     output_path=None,
                     speed=speed,
+                    quiet=True,
+                    **prosody_params(intonation),
                 )
             except Exception as exc:  # noqa: BLE001 — 합성 실패를 호출자에게 코드로 전달한다
                 logger.exception("합성이 실패했다")
                 raise SynthesisFailedError(str(exc)) from exc
 
         sample_rate = self._sample_rate or 44100
-        배열 = np.asarray(파형)
+        try:
+            배열 = apply_style(np.asarray(파형), sample_rate, pitch_semitones, gain_db, formant_shift)
+        except Exception as exc:  # noqa: BLE001 — 효과 실패도 합성 실패로 전달한다
+            logger.exception("음높이·음색·음량 적용이 실패했다")
+            raise SynthesisFailedError(str(exc)) from exc
         wav = _to_wav(배열, sample_rate)
 
         return SynthesisResult(

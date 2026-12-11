@@ -19,7 +19,15 @@ from fastapi.responses import JSONResponse
 from app.config import Settings
 from app.deps import get_settings, get_synthesizer
 from app.schemas import ErrorResponse, SynthesisRequest
-from app.tts import SynthesisFailedError, Synthesizer
+from app.tts import (
+    DEFAULT_INTONATION,
+    MAX_FORMANT_SHIFT,
+    MAX_GAIN_DB,
+    MAX_PITCH_SEMITONES,
+    MIN_FORMANT_SHIFT,
+    SynthesisFailedError,
+    Synthesizer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -110,10 +118,46 @@ async def synthesize(
             f"speed는 0보다 큰 유한한 수여야 하는데 {speed}이(가) 들어왔다.",
         )
 
+    pitch = 요청.pitch_semitones if 요청.pitch_semitones is not None else 0.0
+    gain = 요청.gain_db if 요청.gain_db is not None else 0.0
+    if (
+        not math.isfinite(pitch)
+        or not math.isfinite(gain)
+        or abs(pitch) > MAX_PITCH_SEMITONES
+        or abs(gain) > MAX_GAIN_DB
+    ):
+        return _error(
+            status.HTTP_400_BAD_REQUEST,
+            "INVALID_STYLE",
+            f"pitch_semitones는 ±{MAX_PITCH_SEMITONES:g}, gain_db는 ±{MAX_GAIN_DB:g} 안이어야 하는데"
+            f" {pitch}, {gain}이(가) 들어왔다.",
+        )
+
+    formant = 요청.formant_shift
+    if formant is not None and (
+        not math.isfinite(formant) or not MIN_FORMANT_SHIFT <= formant <= MAX_FORMANT_SHIFT
+    ):
+        return _error(
+            status.HTTP_400_BAD_REQUEST,
+            "INVALID_STYLE",
+            f"formant_shift는 {MIN_FORMANT_SHIFT:g}~{MAX_FORMANT_SHIFT:g} 안이어야 하는데"
+            f" {formant}이(가) 들어왔다.",
+        )
+
+    intonation = 요청.intonation if 요청.intonation is not None else DEFAULT_INTONATION
+    if not math.isfinite(intonation) or not 0.0 <= intonation <= 1.0:
+        return _error(
+            status.HTTP_400_BAD_REQUEST,
+            "INVALID_STYLE",
+            f"intonation은 0~1 안이어야 하는데 {intonation}이(가) 들어왔다.",
+        )
+
     try:
         # 합성은 CPU를 오래 붙잡으므로 이벤트 루프를 막지 않도록 스레드로 넘긴다.
         # 그래야 합성 중에도 /health가 응답한다.
-        결과 = await run_in_threadpool(synthesizer.synthesize, text, speed)
+        결과 = await run_in_threadpool(
+            synthesizer.synthesize, text, speed, pitch, gain, formant, intonation
+        )
     except SynthesisFailedError as exc:
         # 텍스트 탓으로 돌리지 않는다. 가려낼 수 없는 것을 가려낸 척하지 않는다.
         logger.error("합성 실패 — 환경 문제다: %s", exc)

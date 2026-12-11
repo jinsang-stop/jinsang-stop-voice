@@ -56,15 +56,55 @@ class SynthesisRequest(BaseModel):
         description=(
             "말하기 속도. 0보다 커야 하며 아니면 400 `INVALID_SPEED`다."
             " 생략하면 `JINSANGSTOP_TTS_SPEED`(기본 1.0)를 쓴다."
-            " MeloTTS가 노출하는 조절 값은 speed와 speaker_id뿐이므로 `민원인`의 분노 어조는"
-            " 음성이 아니라 대사 자체로 표현한다(ADR-0008)"
+            " 감정 표현(분노는 빠르게 등)에도 쓴다."
+        ),
+    )
+    pitch_semitones: float | None = Field(
+        default=None,
+        description=(
+            "음높이 이동(반음). -12~12. 생략하면 0이다."
+            " MeloTTS 한국어 모델은 화자가 하나뿐이라, 캐릭터별 목소리(낮은 남성 톤 등)와"
+            " 감정(화나면 높고 빠르게, 진정하면 낮고 느리게)을 합성 뒤 음높이로 만든다."
+            " 범위를 벗어나면 400 `INVALID_STYLE`이다."
+        ),
+    )
+    gain_db: float | None = Field(
+        default=None,
+        description=(
+            "음량 조절(dB). -12~12. 생략하면 0이다. 키워도 잘리지 않게 최대치를 넘으면 다시 낮춘다."
+            " 범위를 벗어나면 400 `INVALID_STYLE`이다."
+        ),
+    )
+    formant_shift: float | None = Field(
+        default=None,
+        description=(
+            "음색(포먼트) 비율. 0.75~1.25. 원래 목소리 기준이며 음높이와 따로 움직인다."
+            " 0.85 안팎이면 굵고 체구 큰 목소리, 1.1 안팎이면 가늘고 젊은 목소리다."
+            " 생략하면 포먼트가 음높이를 따라간다(이전 동작)."
+            " 범위를 벗어나면 400 `INVALID_STYLE`이다."
+        ),
+    )
+    intonation: float | None = Field(
+        default=None,
+        description=(
+            "억양 폭. 0~1. 클수록 음높이와 박자가 크게 출렁여 격앙되게, 작을수록 평탄하고 차분하게 들린다."
+            " 생략하면 0.5(MeloTTS 기본값)다. 범위를 벗어나면 400 `INVALID_STYLE`이다."
         ),
     )
 
     model_config = {
         "json_schema_extra": {
             "examples": [
-                {"text": "환불은 영수증이 있어야 가능합니다.", "speed": 1.0}
+                {"text": "환불은 영수증이 있어야 가능합니다.", "speed": 1.0},
+                {"text": "지금 장난해요?", "speed": 1.15, "pitch_semitones": -2.5, "gain_db": 3},
+                {
+                    "text": "아니 그러니까 지금 당장 해 달라고요!",
+                    "speed": 1.12,
+                    "pitch_semitones": -5,
+                    "gain_db": 3,
+                    "formant_shift": 0.86,
+                    "intonation": 0.8,
+                },
             ]
         }
     }

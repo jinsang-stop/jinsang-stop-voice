@@ -107,6 +107,63 @@ def test_speed가_NaN이면_400이다():
     assert 대역.received_text is None
 
 
+def test_음높이와_음량을_주면_합성기로_넘긴다():
+    """캐릭터 목소리·감정 표현 — 생략하면 0이다."""
+    대역 = StubSynthesizer()
+    client = make_client(대역)
+    response = client.post(
+        "/synthesize",
+        json={"text": "지금 장난해요?", "speed": 1.15, "pitch_semitones": -2.5, "gain_db": 3},
+    )
+    assert response.status_code == 200
+    assert 대역.received_speed == pytest.approx(1.15)
+    assert 대역.received_pitch == pytest.approx(-2.5)
+    assert 대역.received_gain == pytest.approx(3)
+
+    client.post("/synthesize", json={"text": "안녕하세요."})
+    assert 대역.received_pitch == 0
+    assert 대역.received_gain == 0
+
+
+def test_음색과_억양을_주면_합성기로_넘기고_생략하면_기본값이다():
+    """캐릭터마다 음색(포먼트), 감정마다 억양 폭을 다르게 준다."""
+    대역 = StubSynthesizer()
+    client = make_client(대역)
+    response = client.post(
+        "/synthesize",
+        json={"text": "지금 장난해요?", "formant_shift": 0.86, "intonation": 0.8},
+    )
+    assert response.status_code == 200
+    assert 대역.received_formant == pytest.approx(0.86)
+    assert 대역.received_intonation == pytest.approx(0.8)
+
+    client.post("/synthesize", json={"text": "안녕하세요."})
+    assert 대역.received_formant is None
+    assert 대역.received_intonation == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    "style",
+    [
+        {"pitch_semitones": 13},
+        {"pitch_semitones": -12.5},
+        {"gain_db": 20},
+        {"formant_shift": 0.5},
+        {"formant_shift": 1.5},
+        {"intonation": -0.1},
+        {"intonation": 1.2},
+    ],
+)
+def test_음높이나_음량이_범위를_벗어나면_400이다(style):
+    대역 = StubSynthesizer()
+    client = make_client(대역)
+    response = client.post("/synthesize", json={"text": "안녕하세요.", **style})
+
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "INVALID_STYLE"
+    assert 대역.received_text is None
+
+
 def test_텍스트가_비면_400이다():
     대역 = StubSynthesizer()
     client = make_client(대역)

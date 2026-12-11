@@ -57,10 +57,26 @@ class StubSynthesizer:
         # 라우터가 무엇을 넘겼는지 확인하려고 기록해 둔다.
         self.received_text: str | None = None
         self.received_speed: float | None = None
+        self.received_pitch: float | None = None
+        self.received_gain: float | None = None
+        self.received_formant: float | None = None
+        self.received_intonation: float | None = None
 
-    def synthesize(self, text: str, speed: float = 1.0) -> SynthesisResult:
+    def synthesize(
+        self,
+        text: str,
+        speed: float = 1.0,
+        pitch_semitones: float = 0.0,
+        gain_db: float = 0.0,
+        formant_shift: float | None = None,
+        intonation: float = 0.5,
+    ) -> SynthesisResult:
         self.received_text = text
         self.received_speed = speed
+        self.received_pitch = pitch_semitones
+        self.received_gain = gain_db
+        self.received_formant = formant_shift
+        self.received_intonation = intonation
         if self._raises is not None:
             raise self._raises
         return SynthesisResult(
