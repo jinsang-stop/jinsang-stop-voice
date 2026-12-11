@@ -171,7 +171,7 @@ curl -X POST http://127.0.0.1:8000/transcribe \
 |---|---|
 | 메서드 · 경로 | `POST /synthesize` |
 | `Content-Type` | `application/json` |
-| 바디 | `{"text": "...", "speed": 1.0}` — `speed`는 생략 가능 |
+| 바디 | `{"text": "...", "speed": 1.0, "pitch_semitones": 0, "gain_db": 0, "formant_shift": 0.85, "intonation": 0.5}` — `text` 외에는 모두 생략 가능 |
 | 응답 | `audio/wav` (16비트 PCM, 모노, 44100Hz) |
 
 ```bash
@@ -190,8 +190,20 @@ x-processing-seconds: 2.80
 x-sample-rate: 44100
 ```
 
-`speed`를 생략하면 `JINSANGSTOP_TTS_SPEED`(기본 1.0)를 쓴다. MeloTTS가 노출하는 조절 값은
-`speed`와 `speaker_id`뿐이므로 `민원인`의 분노 어조는 음성이 아니라 대사 자체로 표현한다(ADR-0008).
+`speed`를 생략하면 `JINSANGSTOP_TTS_SPEED`(기본 1.0)를 쓴다.
+
+**캐릭터 목소리와 감정.** MeloTTS 한국어 모델은 화자가 하나뿐이라, 같은 목소리를 아래 값으로 바꿔
+캐릭터(카드)와 감정을 나눈다. 백엔드가 카드 기본값 위에 감정 변화를 더해 보낸다.
+
+| 값 | 범위 | 언제 입히나 | 효과 |
+|---|---|---|---|
+| `pitch_semitones` | ±12 | 합성 뒤(위상 보코더) | 음높이 |
+| `formant_shift` | 0.75~1.25 | 합성 뒤(스펙트럼 포락선 이동) | **음색** — 원래 목소리 기준 비율. 0.85면 굵고 체구 큰 목소리, 1.07이면 가늘고 젊은 목소리. 음높이와 따로 움직인다. 생략하면 음높이를 따라간다(이전 동작 — 음높이만 낮추면 '늘어진 테이프' 소리가 난다) |
+| `intonation` | 0~1 | 합성 중(MeloTTS 잡음값) | **억양 폭** — 클수록 음높이·박자가 출렁여 격앙되게, 작을수록 평탄하게. 0.5가 MeloTTS 기본값 |
+| `gain_db` | ±12 | 합성 뒤 | 음량. 최대 진폭을 넘지 않게 맞춘다 |
+
+음높이만으로 나누던 때는 두 손님이 같은 사람처럼 들렸다. 귀로 비교하려면
+`scriptsoice_samples.py`가 카드별 목소리 × 감정 5종을 WAV로 뽑는다(일반 터미널에서 돌린다).
 
 이 서비스는 대사를 만들지도 검사하지도 않는다. 금칙 표현과 한국어 여부를 보는 `출력 검사`는
 백엔드 몫이고(ADR-0009), 여기 도착한 텍스트는 이미 통과한 것으로 본다.
@@ -200,6 +212,7 @@ x-sample-rate: 44100
 |---|---|---|
 | 400 | `EMPTY_TEXT` | 텍스트가 비었거나 공백뿐이다 |
 | 400 | `INVALID_SPEED` | `speed`가 0 이하이거나 유한한 수가 아니다 — 보낸 쪽 문제 |
+| 400 | `INVALID_STYLE` | `pitch_semitones`·`gain_db`·`formant_shift`·`intonation`이 범위를 벗어났다 |
 | 413 | `TEXT_TOO_LONG` | `JINSANGSTOP_MAX_TEXT_CHARS`(기본 500자)를 넘었다 |
 | 503 | `TTS_NOT_READY` | 모델이 아직 안 올라왔다 — **이쪽 문제** |
 | 503 | `TTS_FAILED` | 텍스트는 받았는데 합성이 실패했다 — **이쪽 문제** |
@@ -280,6 +293,24 @@ ADR-0009와 PRD-v2가 "받은 `llama-server` 버전에서 확인한다"고 남�
 
 추론 모드는 요청마다 `chat_template_kwargs`로 끄는 것 외에 서버 인자 `--reasoning off`로도 끌 수 있다.
 어느 쪽을 쓸지는 백엔드와 맞춘다.
+
+## 통합 실행 · 통합 점검
+
+세 저장소(`jinsang-stop-backend` · `-frontend` · `-voice`)를 나란히 클론해 두면 한 번에 띄우고 점검할 수 있다.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1           # MySQL·추론·음성·백엔드·프론트를 각자 창으로
+powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1 -Smoke    # 다 뜨면 통합 점검까지
+.venv\Scripts\python.exe scripts\integration_smoke.py --card 2           # 이미 떠 있으면 점검만
+```
+
+- `start-all.ps1` — Docker의 MySQL을 띄우고(3306을 다른 DB가 쓰면 `compose.mysql-3307.yaml`로 3307에 열고
+  백엔드 `DB_URL`도 맞춘다), 나머지 넷을 창으로 띄운 뒤 헬스 체크가 다 통과할 때까지 기다린다.
+  이미 떠 있는 것은 건너뛴다.
+- `integration_smoke.py` — 브라우저·마이크 없이 실제 경로를 탄다. 점검용 계정 가입 → 세션 시작(첫 마디 음성)
+  → 무음 제출이 `UNHEARD`이고 턴을 안 쓰는지 → 직원 대사를 **음성 서비스로 합성해 녹음 대신** 제출
+  (전사 · 장면 판정 · 손님 대사 · 감정 · 음성) → 점수 조회 → 중단 → 리포트. 단계마다 걸린 시간을 찍고,
+  어긋나면 종료 코드 1이다. 동시에 1세션만 되므로 브라우저 세션이 진행 중이면 먼저 중단한다.
 
 ## 테스트
 
