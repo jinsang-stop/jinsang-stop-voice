@@ -69,7 +69,7 @@ def _f0(signal: np.ndarray) -> float:
 
 def test_포먼트만_옮기면_음색_봉우리는_움직이고_음높이와_길이는_그대로다():
     wave = _formant_wave(1500)
-    shifted = shift_formants(wave, 0.8)
+    shifted = shift_formants(wave, 0.8, SR)
     assert len(shifted) == len(wave)
     # 봉우리는 1500 → 약 1200Hz로 내려간다(하모닉스 간격 150Hz만큼 오차 허용)
     assert abs(_spectral_peak(shifted) - 1200) <= 160

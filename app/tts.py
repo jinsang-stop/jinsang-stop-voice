@@ -61,49 +61,67 @@ PEAK_LIMIT = 0.97
 #: 포먼트 이동용 STFT 설정 — 44.1kHz에서 창 46ms·홉 5.8ms
 _N_FFT = 2048
 _HOP = 256
-#: 스펙트럼 포락선을 얻는 켑스트럼 차수. 목소리 기본 주파수(남성 ~100Hz → 441샘플)보다
-#: 훨씬 낮은 쿼프런시만 남겨 하모닉스 결은 버리고 성도(포먼트) 모양만 남긴다.
-_ENVELOPE_CEPSTRUM = 40
+#: 스펙트럼 포락선을 얻을 때 남기는 쿼프런시 상한(초). 하모닉스 결(기본 주기, 높은 목소리 450Hz → 2.2ms)은
+#: 버리고 성도(포먼트) 모양만 남기는 경계다. 샘플 수로 고정하면 샘플레이트에 따라 해상도가 달라진다 —
+#: 예전엔 40샘플(44.1kHz에서 0.9ms ≈ 1.1kHz 해상도)이라 포먼트가 뭉개져 낮추는 쪽 이동이 거의 먹지 않았다.
+_ENVELOPE_QUEFRENCY_S = 0.0022
+#: 포락선을 맞출 때 한 빈을 키울 수 있는 최대 배율(+9dB)
+_MAX_ENVELOPE_GAIN = 10 ** (9 / 20)
 
 
-def _spectral_envelope(크기: np.ndarray) -> np.ndarray:
+def _spectral_envelope(크기: np.ndarray, sample_rate: int) -> np.ndarray:
     """프레임별 스펙트럼 포락선 — 켑스트럼을 낮은 차수만 남겨 부드럽게 만든다."""
     로그 = np.log(np.maximum(크기, 1e-8))
     켑스트럼 = np.fft.irfft(로그, axis=0)
-    켑스트럼[_ENVELOPE_CEPSTRUM:-_ENVELOPE_CEPSTRUM + 1 or None] = 0.0
+    차수 = max(8, int(sample_rate * _ENVELOPE_QUEFRENCY_S))
+    켑스트럼[차수 : 켑스트럼.shape[0] - 차수 + 1] = 0.0
     return np.exp(np.fft.rfft(켑스트럼, axis=0).real[: 크기.shape[0]])
 
 
-def shift_formants(파형: np.ndarray, ratio: float) -> np.ndarray:
+def _warp_envelope(포락선: np.ndarray, ratio: float) -> np.ndarray:
+    """새 포락선(f) = 포락선(f / ratio) — 주파수 축으로 늘이거나 줄인다. 빈 사이는 선형 보간한다."""
+    빈수 = 포락선.shape[0]
+    원래위치 = np.arange(빈수, dtype=np.float64) / ratio
+    아래 = np.clip(np.floor(원래위치).astype(int), 0, 빈수 - 1)
+    위 = np.clip(아래 + 1, 0, 빈수 - 1)
+    비율 = (원래위치 - np.floor(원래위치))[:, None]
+    새포락선 = 포락선[아래] * (1 - 비율) + 포락선[위] * 비율
+    # 원래 범위를 벗어난 고역은 끝값으로 채우지 않고 줄인다(쇳소리 방지)
+    새포락선[원래위치 > 빈수 - 1] *= 0.1
+    return 새포락선
+
+
+def _impose_envelope(파형: np.ndarray, 목표포락선: np.ndarray, sample_rate: int) -> np.ndarray:
+    """파형의 미세 구조(성대 진동·음높이)는 두고 스펙트럼 포락선만 목표로 바꾼다. 위상은 파형 것을 쓴다."""
+    import librosa
+
+    스펙트럼 = librosa.stft(파형, n_fft=_N_FFT, hop_length=_HOP)
+    크기 = np.abs(스펙트럼)
+    # 빈마다 목표 포락선 / 지금 포락선만큼 키우거나 줄인다. 음높이를 내리면 맨 위 대역이 거의 비는데,
+    # 거기를 그대로 맞추면 빈 대역의 잡음을 키워 쇳소리가 난다 — 그래서 키우는 쪽은 최대 +9dB로 묶는다.
+    프레임 = min(크기.shape[1], 목표포락선.shape[1])
+    이득 = 목표포락선[:, :프레임] / np.maximum(_spectral_envelope(크기, sample_rate)[:, :프레임], 1e-8)
+    새크기 = 크기.copy()
+    새크기[:, :프레임] = 크기[:, :프레임] * np.minimum(이득, _MAX_ENVELOPE_GAIN)
+    결과 = librosa.istft(새크기 * np.exp(1j * np.angle(스펙트럼)), hop_length=_HOP, length=len(파형))
+    return 결과.astype(np.float32)
+
+
+def _envelope_of(파형: np.ndarray, sample_rate: int) -> np.ndarray:
+    import librosa
+
+    return _spectral_envelope(np.abs(librosa.stft(파형, n_fft=_N_FFT, hop_length=_HOP)), sample_rate)
+
+
+def shift_formants(파형: np.ndarray, ratio: float, sample_rate: int = 44100) -> np.ndarray:
     """음높이는 그대로 두고 포먼트(음색)만 ratio배로 옮긴다.
 
     프레임마다 크기 스펙트럼을 포락선(성도)과 미세 구조(성대 진동)로 나누고, 포락선만 주파수 축으로
-    늘이거나 줄인 뒤 다시 곱한다. 위상은 원래 것을 쓴다. 같은 화자 하나로 체구·나이가 다른 사람처럼
-    들리게 하는 데 쓴다.
+    늘이거나 줄인 뒤 다시 곱한다. 같은 화자 하나로 체구·나이가 다른 사람처럼 들리게 하는 데 쓴다.
     """
-    import librosa
-
     if abs(ratio - 1.0) < 1e-3 or 파형.size < _N_FFT:
         return 파형
-    스펙트럼 = librosa.stft(파형, n_fft=_N_FFT, hop_length=_HOP)
-    크기 = np.abs(스펙트럼)
-    포락선 = _spectral_envelope(크기)
-    미세구조 = 크기 / np.maximum(포락선, 1e-8)
-
-    # 새 포락선(f) = 원래 포락선(f / ratio) — 빈 사이를 선형 보간한다
-    빈 = np.arange(크기.shape[0], dtype=np.float64)
-    원래위치 = 빈 / ratio
-    아래 = np.clip(np.floor(원래위치).astype(int), 0, 크기.shape[0] - 1)
-    위 = np.clip(아래 + 1, 0, 크기.shape[0] - 1)
-    비율 = (원래위치 - np.floor(원래위치))[:, None]
-    새포락선 = 포락선[아래] * (1 - 비율) + 포락선[위] * 비율
-    # 원래 범위를 벗어난 고역은 원래 포락선의 끝값으로 채우지 않고 줄인다(쇳소리 방지)
-    새포락선[원래위치 > 크기.shape[0] - 1] *= 0.1
-
-    결과 = librosa.istft(
-        미세구조 * 새포락선 * np.exp(1j * np.angle(스펙트럼)), hop_length=_HOP, length=len(파형)
-    )
-    return 결과.astype(np.float32)
+    return _impose_envelope(파형, _warp_envelope(_envelope_of(파형, sample_rate), ratio), sample_rate)
 
 
 def apply_style(
@@ -117,20 +135,22 @@ def apply_style(
 
     MeloTTS 한국어 모델은 화자가 하나뿐이고 감정 조절값이 없으므로 합성 뒤에 바꾼다.
     음높이는 길이를 유지한 채 옮긴다(위상 보코더). 위상 보코더는 포먼트까지 같이 옮기므로,
-    `formant_shift`를 주면 음높이를 옮긴 뒤 포먼트를 **원래 목소리 기준** 그 비율로 다시 맞춘다
+    `formant_shift`를 주면 **원래 목소리의 포락선**을 그 비율로 늘이거나 줄여 음높이를 옮긴 파형에 다시 입힌다.
+    음높이 이동이 남긴 포먼트 변화를 되돌리는 계산을 따로 하지 않아 오차가 쌓이지 않는다
     (음높이만 낮춘 '늘어진 테이프' 소리 대신 실제로 체구가 큰 사람 소리가 난다).
     주지 않으면 포먼트는 음높이를 따라간다(이전 동작).
     음량을 키워도 잘리지 않도록 최대 진폭을 맞춘다.
     """
     배열 = np.asarray(파형, dtype=np.float32)
+    목표포락선 = None
+    if formant_shift is not None and 배열.size >= _N_FFT:
+        목표포락선 = _warp_envelope(_envelope_of(배열, sample_rate), float(formant_shift))
     if pitch_semitones:
         import librosa  # MeloTTS가 이미 끌고 오는 의존성이다
 
         배열 = librosa.effects.pitch_shift(배열, sr=sample_rate, n_steps=float(pitch_semitones))
-    if formant_shift is not None:
-        # 위상 보코더가 이미 옮긴 만큼을 빼고 남은 비율만 옮긴다
-        이미옮긴비율 = 2 ** (float(pitch_semitones) / 12)
-        배열 = shift_formants(배열, float(formant_shift) / 이미옮긴비율)
+    if 목표포락선 is not None:
+        배열 = _impose_envelope(배열, 목표포락선, sample_rate)
     if gain_db:
         배열 = 배열 * float(10 ** (gain_db / 20))
     peak = float(np.max(np.abs(배열))) if 배열.size else 0.0
