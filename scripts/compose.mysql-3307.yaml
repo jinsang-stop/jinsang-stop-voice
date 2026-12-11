@@ -1,0 +1,6 @@
+# 이 PC에 MariaDB·MySQL 윈도 서비스가 3306을 잡고 있을 때 쓰는 덮어쓰기 파일.
+# 백엔드 compose.yaml 뒤에 붙여 MySQL 컨테이너를 3307로 연다(start-all.ps1이 알아서 붙인다).
+services:
+  mysql:
+    ports: !override
+      - "3307:3306"
