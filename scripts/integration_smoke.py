@@ -188,7 +188,9 @@ def run(args: argparse.Namespace) -> None:
             audio_s = wav_seconds(base64.b64decode(turn["complainantAudio"]))
             print(f"  전사   : {turn['userTranscript']}")
             print(f"  판정   : {turn['judgement']} — {turn['judgementReason']}"
-                  f" (장면 {turn['sceneOrder']}{' → 다음 장면' if turn['sceneAdvanced'] else ''})")
+                  # 장면을 넘겼으면 응답의 sceneOrder는 이미 다음 장면이다
+                  + (f" (장면 {turn['sceneOrder'] - 1} 통과 → 장면 {turn['sceneOrder']})" if turn["sceneAdvanced"]
+                     else f" (장면 {turn['sceneOrder']})"))
             print(f"  손님   : [{turn['complainantMood']}] {turn['complainantLine']} (음성 {audio_s:.1f}초)")
             score = turn.get("score") or {}
             print(f"  채점   : {score.get('status')}")
