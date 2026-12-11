@@ -8,6 +8,12 @@
     사용:
         powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1
         powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1 -Smoke      # 다 뜨면 통합 점검까지
+        powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1 -Demo       # 시연 모드(아래)
+
+    시연 모드(-Demo)
+    - 훈련을 짧게: 장면 2개(첫 장면 + 마무리 장면), 최대 6턴. -DemoScenes·-DemoTurns로 바꾼다.
+    - 시연 계정(demo / demo-pass-1234)과 지난 2주치 연습 기록(성공·실패 섞임)을 넣는다. 계정이 있으면 건너뛴다.
+    - 이미 떠 있는 백엔드에는 적용되지 않는다 — 백엔드 창을 닫고 다시 실행한다.
 
     끄기: 각 창에서 Ctrl+C. MySQL 컨테이너는 `docker compose -f ..\jinsang-stop-backend\compose.yaml stop`.
 
@@ -20,6 +26,9 @@
 param(
     [switch]$Smoke,
     [switch]$SkipInference,
+    [switch]$Demo,
+    [int]$DemoScenes = 2,
+    [int]$DemoTurns = 6,
     [int]$TimeoutSeconds = 600
 )
 
@@ -85,7 +94,14 @@ else { Start-Window '진상멈춰 음성 8000' $voiceRoot "`$env:HF_HUB_OFFLINE=
 
 Write-Output "=== 4. 백엔드 (8080) ==="
 if (Test-Port 8080) { Write-Output "  이미 떠 있다" }
-else { Start-Window '진상멈춰 백엔드 8080' $backendRoot "`$env:DB_URL='$dbUrl'; .\gradlew.bat bootRun" }
+else {
+    $backendEnv = "`$env:DB_URL='$dbUrl'; "
+    if ($Demo) {
+        $backendEnv += "`$env:DEMO_SEED_ENABLED='true'; `$env:TRAINING_MAX_SCENES='$DemoScenes'; `$env:TRAINING_MAX_TURNS='$DemoTurns'; "
+        Write-Output "  시연 모드 — 장면 $DemoScenes개 · 최대 $DemoTurns턴 · 시연 계정 demo / demo-pass-1234"
+    }
+    Start-Window '진상멈춰 백엔드 8080' $backendRoot "$backendEnv.\gradlew.bat bootRun"
+}
 
 Write-Output "=== 5. 프론트 (5173) ==="
 if (Test-Port 5173) { Write-Output "  이미 떠 있다" }

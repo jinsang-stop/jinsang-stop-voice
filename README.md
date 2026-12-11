@@ -301,6 +301,7 @@ ADR-0009와 PRD-v2가 "받은 `llama-server` 버전에서 확인한다"고 남�
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1           # MySQL·추론·음성·백엔드·프론트를 각자 창으로
 powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1 -Smoke    # 다 뜨면 통합 점검까지
+powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1 -Demo     # 시연 모드(짧은 훈련 + 시연 계정 기록)
 .venv\Scripts\python.exe scripts\integration_smoke.py --card 2           # 이미 떠 있으면 점검만
 ```
 
@@ -311,6 +312,20 @@ powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1 -Smoke    # 다 �
   → 무음 제출이 `UNHEARD`이고 턴을 안 쓰는지 → 직원 대사를 **음성 서비스로 합성해 녹음 대신** 제출
   (전사 · 장면 판정 · 손님 대사 · 감정 · 음성) → 점수 조회 → 중단 → 리포트. 단계마다 걸린 시간을 찍고,
   어긋나면 종료 코드 1이다. 동시에 1세션만 되므로 브라우저 세션이 진행 중이면 먼저 중단한다.
+- `-Demo` — 백엔드를 시연 모드로 띄운다. 훈련은 장면 2개(첫 장면 + 마무리 장면)·최대 6턴으로 줄고
+  (`-DemoScenes 3 -DemoTurns 8`처럼 바꿀 수 있다), 시연 계정 `demo` / `demo-pass-1234`에 지난 2주치 연습 기록
+  (실패 2번 뒤 점점 빨리 진정)이 들어가 성장 기록 그래프가 처음부터 보인다. 백엔드가 이미 떠 있으면 적용되지
+  않으니 백엔드 창을 닫고 다시 실행한다. 실측: 짧은 모드에서 두 카드 모두 4턴(약 30초)에 진정.
+
+### 발표장 시연 체크리스트
+
+- 노트북 한 대에서 다섯 개가 다 돈다(외부 네트워크 불필요). 전날 `-Demo -Smoke`로 한 번 끝까지 돌려 둔다.
+- **마이크**: 핀 마이크나 단일 지향 마이크를 쓴다. 강당 스피커 소리가 마이크로 다시 들어가면 손님 말이 전사돼
+  엉뚱한 판정이 나온다 — 말할 때만 「말하기 시작」을 누르고, 스피커와 마이크를 떨어뜨린다.
+  시작 전에 훈련 화면의 「마이크 테스트」로 입력 장치와 레벨을 확인한다.
+- **스피커**: 손님 목소리는 노트북 출력으로 나온다. 윈도 기본 출력 장치를 강당 스피커(HDMI·3.5mm)로 바꿔 둔다.
+- 첫 훈련 첫 턴은 모델 예열로 조금 느리다 — 발표 전에 한 판 돌려 데워 둔다.
+- 동시에 1세션만 된다. 발표 중 다른 탭에서 훈련을 열지 않는다.
 
 ## 테스트
 
