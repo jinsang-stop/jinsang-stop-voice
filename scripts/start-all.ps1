@@ -129,6 +129,13 @@ else {
         # `$DemoScenes개`로 쓰면 PowerShell이 한글까지 변수 이름으로 삼켜 빈 값이 찍히므로 중괄호로 끊는다.
         Write-Output "  시연 모드 — 장면 ${DemoScenes}개 · 최대 ${DemoTurns}턴 · 시연 계정 demo / demo-pass-1234"
     }
+    # RAM이 64GB보다 작으면 22GB 모델이 다 올라가지 못해 페이징으로 한 턴의 대사 생성이 60초(기본 대기)를 넘길 수 있다.
+    # RAM 32GB PC 실측(2026-12-16): 기본값이면 첫 직원 턴이 503, 300초로 늘리면 턴당 10~15초로 끝까지 통과.
+    $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+    if ($ramGB -lt 60 -and -not $env:INFERENCE_COMPLETION_TIMEOUT) {
+        $backendEnv += "`$env:INFERENCE_COMPLETION_TIMEOUT='300s'; "
+        Write-Output "  RAM ${ramGB}GB — 64GB보다 작아 대사 생성이 느리다. 백엔드의 추론 대기 시간을 300초로 늘린다(턴당 10초 넘게 걸릴 수 있다)."
+    }
     Start-Window '진상멈춰 백엔드 8080' $backendRoot "$backendEnv.\gradlew.bat bootRun"
 }
 
