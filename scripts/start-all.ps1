@@ -63,9 +63,37 @@ function Start-Window([string]$title, [string]$workDir, [string]$command) {
     Write-Output "  ↗ $title 창을 띄웠다"
 }
 
+# Docker 엔진이 응답하는지. 윈도 PowerShell 5.1은 Stop일 때 외부 명령의 stderr만으로도 멈추므로 여기서만 Continue로 내린다.
+function Test-DockerEngine {
+    $ErrorActionPreference = 'Continue'
+    docker info *> $null
+    return ($LASTEXITCODE -eq 0)
+}
+
+# Docker Desktop이 꺼져 있으면 켠다. 비정상 종료(전원·강제 종료) 뒤에는 %LOCALAPPDATA%\Docker\run에
+# 소켓 파일(sailor-ingest.sock 등)이 남아 다음 기동이 "rename ... The file cannot be accessed by the system"으로
+# 죽는다(2026-12 확인). Docker Desktop이 돌고 있지 않을 때만 그 파일들을 지우고 띄운다.
+function Start-DockerEngine {
+    if (Test-DockerEngine) { return $true }
+    $desktopExe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
+    if (-not (Test-Path $desktopExe)) { return $false }
+    if (-not (Get-Process 'Docker Desktop' -ErrorAction SilentlyContinue)) {
+        $runDir = Join-Path $env:LOCALAPPDATA 'Docker\run'
+        Get-ChildItem -Force $runDir -Include '*.sock', '*.sock.stale' -Recurse -ErrorAction SilentlyContinue |
+            ForEach-Object { Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue; Write-Host "  남은 소켓 파일 정리: $($_.Name)" }
+        Write-Host "  Docker Desktop을 켠다(최대 3분 기다린다)"
+        Start-Process $desktopExe
+    }
+    $deadline = (Get-Date).AddMinutes(3)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-DockerEngine) { return $true }
+        Start-Sleep -Seconds 5
+    }
+    return $false
+}
+
 Write-Output "=== 1. MySQL ==="
-docker info *> $null
-if ($LASTEXITCODE -ne 0) { Write-Error "Docker가 꺼져 있다. Docker Desktop을 켠 뒤 다시 실행해라."; exit 1 }
+if (-not (Start-DockerEngine)) { Write-Error "Docker 엔진이 뜨지 않았다. Docker Desktop을 직접 켜고 오류 창이 있으면 내용을 확인한 뒤 다시 실행해라."; exit 1 }
 $composeArgs = @('compose', '-f', (Join-Path $backendRoot 'compose.yaml'))
 $dbPort = 3306
 $running = (docker ps --filter 'name=jinsangstop-mysql' --format '{{.Ports}}')
@@ -98,7 +126,15 @@ else {
     $backendEnv = "`$env:DB_URL='$dbUrl'; "
     if ($Demo) {
         $backendEnv += "`$env:DEMO_SEED_ENABLED='true'; `$env:TRAINING_MAX_SCENES='$DemoScenes'; `$env:TRAINING_MAX_TURNS='$DemoTurns'; "
-        Write-Output "  시연 모드 — 장면 $DemoScenes개 · 최대 $DemoTurns턴 · 시연 계정 demo / demo-pass-1234"
+        # `$DemoScenes개`로 쓰면 PowerShell이 한글까지 변수 이름으로 삼켜 빈 값이 찍히므로 중괄호로 끊는다.
+        Write-Output "  시연 모드 — 장면 ${DemoScenes}개 · 최대 ${DemoTurns}턴 · 시연 계정 demo / demo-pass-1234"
+    }
+    # RAM이 64GB보다 작으면 22GB 모델이 다 올라가지 못해 페이징으로 한 턴의 대사 생성이 60초(기본 대기)를 넘길 수 있다.
+    # RAM 32GB PC 실측(2026-12-16): 기본값이면 첫 직원 턴이 503, 300초로 늘리면 턴당 10~15초로 끝까지 통과.
+    $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+    if ($ramGB -lt 60 -and -not $env:INFERENCE_COMPLETION_TIMEOUT) {
+        $backendEnv += "`$env:INFERENCE_COMPLETION_TIMEOUT='300s'; "
+        Write-Output "  RAM ${ramGB}GB — 64GB보다 작아 대사 생성이 느리다. 백엔드의 추론 대기 시간을 300초로 늘린다(턴당 10초 넘게 걸릴 수 있다)."
     }
     Start-Window '진상멈춰 백엔드 8080' $backendRoot "$backendEnv.\gradlew.bat bootRun"
 }

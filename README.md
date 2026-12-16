@@ -16,6 +16,37 @@
 이 서비스는 **Spring 백엔드만 호출한다**(ADR-0008). 브라우저에서 직접 부르지 않으며 외부에 노출하지 않는다.
 받은 오디오는 디스크에 쓰지 않고 메모리에서만 다룬다(ADR-0006).
 
+## 빠른 시작 — 받아서 바로 시연하기
+
+이 저장소만 받으면 나머지는 스크립트가 맞춘다.
+
+```powershell
+git clone https://github.com/jinsang-stop/jinsang-stop-voice.git
+cd jinsang-stop-voice
+.\setup.cmd        # 처음 한 번(더블클릭해도 된다) — 의존성 · llama.cpp · 모델 약 22GB를 받는다
+.\start-demo.cmd   # 다섯 개를 띄운다(시연 모드) → http://localhost:5173, 계정 demo / demo-pass-1234
+```
+
+| 필요한 것 | 기준 |
+|---|---|
+| GPU | NVIDIA, VRAM 8GB 이상 — 없으면 손님 대사 생성(`추론 서비스`)이 돌지 않는다 |
+| RAM | 64GB 권장. 32GB도 끝까지 돌지만 턴당 10~15초 걸린다(2026-12-16 실측) |
+| 디스크 | 약 30GB 여유 |
+| 프로그램 | Git · Python 3.13 · Node 22.22 이상 · JDK 21 · Docker Desktop |
+
+`setup.cmd`(`scripts\setup.ps1`)가 하는 일:
+
+1. 사양·프로그램 점검 — 모자라면 무엇이 모자란지와 `winget` 설치 명령을 보여 주고 **아무것도 설치하지 않고 멈춘다**
+2. 옆 저장소(`jinsang-stop-backend` · `jinsang-stop-frontend`)를 같은 폴더에 클론
+3. 음성 서비스 가상환경과 의존성(아래 "설치" 절과 같은 절차)
+4. llama.cpp `b11330` CUDA 빌드 · cudart를 `tools\`에 풀고 GPU 인식 확인
+5. 추론 모델을 `models\`에 받기 — 끊기면 다시 돌리면 이어받고, 크기와 SHA-256을 허브 값과 맞춘다
+6. 음성 모델(whisper · MeloTTS)을 미리 받기 — `start-all.ps1`은 음성 서비스를 오프라인 모드로 띄우므로 캐시가 있어야 한다
+7. 프론트 `npm ci` · 백엔드 빌드 · MySQL 이미지 받기
+
+끝난 단계는 건너뛰므로 여러 번 돌려도 된다(`-Force`면 전부 다시). 저장소를 `git pull`한 뒤에도 한 번 돌린다.
+처음 한 번은 NVIDIA 제어판의 CUDA 시스템 메모리 폴백을 끈다(아래 "시연 장비 실측" 절).
+
 ## 요구 사항
 
 - Python 3.13 (확인 환경: 3.13.2 / Windows 11)
@@ -308,6 +339,11 @@ powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1 -Demo     # 시�
 - `start-all.ps1` — Docker의 MySQL을 띄우고(3306을 다른 DB가 쓰면 `compose.mysql-3307.yaml`로 3307에 열고
   백엔드 `DB_URL`도 맞춘다), 나머지 넷을 창으로 띄운 뒤 헬스 체크가 다 통과할 때까지 기다린다.
   이미 떠 있는 것은 건너뛴다.
+  - Docker 엔진이 꺼져 있으면 Docker Desktop을 켠다. 비정상 종료 뒤 `%LOCALAPPDATA%\Docker\run`에 남은
+    소켓 파일(`sailor-ingest.sock` 등) 때문에 Docker Desktop이 "rename ... The file cannot be accessed by the system"
+    오류 창을 띄우며 죽는 일이 있어, Docker Desktop이 돌고 있지 않을 때만 그 파일들을 지우고 띄운다.
+  - RAM이 64GB보다 작으면 백엔드의 추론 대기 시간(`INFERENCE_COMPLETION_TIMEOUT`)을 300초로 늘린다.
+    RAM 32GB PC에서 기본값 60초로는 첫 직원 턴이 503으로 끝났다.
 - `integration_smoke.py` — 브라우저·마이크 없이 실제 경로를 탄다. 점검용 계정 가입 → 세션 시작(첫 마디 음성)
   → 무음 제출이 `UNHEARD`이고 턴을 안 쓰는지 → 직원 대사를 **음성 서비스로 합성해 녹음 대신** 제출
   (전사 · 장면 판정 · 손님 대사 · 감정 · 음성) → 점수 조회 → 중단 → 리포트. 단계마다 걸린 시간을 찍고,
