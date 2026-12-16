@@ -63,9 +63,37 @@ function Start-Window([string]$title, [string]$workDir, [string]$command) {
     Write-Output "  ↗ $title 창을 띄웠다"
 }
 
+# Docker 엔진이 응답하는지. 윈도 PowerShell 5.1은 Stop일 때 외부 명령의 stderr만으로도 멈추므로 여기서만 Continue로 내린다.
+function Test-DockerEngine {
+    $ErrorActionPreference = 'Continue'
+    docker info *> $null
+    return ($LASTEXITCODE -eq 0)
+}
+
+# Docker Desktop이 꺼져 있으면 켠다. 비정상 종료(전원·강제 종료) 뒤에는 %LOCALAPPDATA%\Docker\run에
+# 소켓 파일(sailor-ingest.sock 등)이 남아 다음 기동이 "rename ... The file cannot be accessed by the system"으로
+# 죽는다(2026-12 확인). Docker Desktop이 돌고 있지 않을 때만 그 파일들을 지우고 띄운다.
+function Start-DockerEngine {
+    if (Test-DockerEngine) { return $true }
+    $desktopExe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
+    if (-not (Test-Path $desktopExe)) { return $false }
+    if (-not (Get-Process 'Docker Desktop' -ErrorAction SilentlyContinue)) {
+        $runDir = Join-Path $env:LOCALAPPDATA 'Docker\run'
+        Get-ChildItem -Force $runDir -Include '*.sock', '*.sock.stale' -Recurse -ErrorAction SilentlyContinue |
+            ForEach-Object { Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue; Write-Host "  남은 소켓 파일 정리: $($_.Name)" }
+        Write-Host "  Docker Desktop을 켠다(최대 3분 기다린다)"
+        Start-Process $desktopExe
+    }
+    $deadline = (Get-Date).AddMinutes(3)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-DockerEngine) { return $true }
+        Start-Sleep -Seconds 5
+    }
+    return $false
+}
+
 Write-Output "=== 1. MySQL ==="
-docker info *> $null
-if ($LASTEXITCODE -ne 0) { Write-Error "Docker가 꺼져 있다. Docker Desktop을 켠 뒤 다시 실행해라."; exit 1 }
+if (-not (Start-DockerEngine)) { Write-Error "Docker 엔진이 뜨지 않았다. Docker Desktop을 직접 켜고 오류 창이 있으면 내용을 확인한 뒤 다시 실행해라."; exit 1 }
 $composeArgs = @('compose', '-f', (Join-Path $backendRoot 'compose.yaml'))
 $dbPort = 3306
 $running = (docker ps --filter 'name=jinsangstop-mysql' --format '{{.Ports}}')
