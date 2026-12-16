@@ -126,7 +126,8 @@ else {
     $backendEnv = "`$env:DB_URL='$dbUrl'; "
     if ($Demo) {
         $backendEnv += "`$env:DEMO_SEED_ENABLED='true'; `$env:TRAINING_MAX_SCENES='$DemoScenes'; `$env:TRAINING_MAX_TURNS='$DemoTurns'; "
-        Write-Output "  시연 모드 — 장면 $DemoScenes개 · 최대 $DemoTurns턴 · 시연 계정 demo / demo-pass-1234"
+        # `$DemoScenes개`로 쓰면 PowerShell이 한글까지 변수 이름으로 삼켜 빈 값이 찍히므로 중괄호로 끊는다.
+        Write-Output "  시연 모드 — 장면 ${DemoScenes}개 · 최대 ${DemoTurns}턴 · 시연 계정 demo / demo-pass-1234"
     }
     Start-Window '진상멈춰 백엔드 8080' $backendRoot "$backendEnv.\gradlew.bat bootRun"
 }
