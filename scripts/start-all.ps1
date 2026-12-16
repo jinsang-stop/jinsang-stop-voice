@@ -1,7 +1,8 @@
 ﻿<#
     진상 멈춰 — 로컬 통합 실행 (MySQL · 추론 · 음성 · 백엔드 · 프론트)
 
-    다섯 개를 각자 창으로 띄우고 헬스 체크가 모두 통과할 때까지 기다린다.
+    다섯 개를 각자 창으로 띄우고 헬스 체크가 모두 통과할 때까지 기다린 뒤 브라우저를 연다.
+    음성 서비스 → (Docker 켜기만) → 추론 → 프론트 → (Docker 대기) MySQL → 백엔드 순으로 띄워 Docker 기동 시간과 겹친다.
     세 저장소는 나란히 클론돼 있어야 한다:
         Desktop\jinsang-stop-backend · jinsang-stop-frontend · jinsang-stop-voice
 
@@ -18,15 +19,16 @@
     끄기: 각 창에서 Ctrl+C. MySQL 컨테이너는 `docker compose -f ..\jinsang-stop-backend\compose.yaml stop`.
 
     주의
-    - Docker Desktop이 켜져 있어야 한다(꺼져 있으면 띄워 달라고 말하고 멈춘다).
+    - Docker Desktop이 꺼져 있으면 켠다(3분 안에 안 뜨면 멈춘다).
     - 3306을 다른 MySQL·MariaDB가 쓰고 있으면 컨테이너를 3307로 열고 백엔드 DB_URL도 3307로 준다.
     - 추론 서비스는 VRAM을 크게 쓴다. 캐릭터 이미지 생성(SDXL)과 동시에 돌리지 않는다.
-    - 브라우저는 반드시 http://localhost:5173 으로 연다(쿠키·CORS 기준 주소).
+    - 브라우저는 반드시 http://localhost:5173 으로 연다(쿠키·CORS 기준 주소). 다 뜨면 스크립트가 직접 연다(-NoBrowser로 끔).
 #>
 param(
     [switch]$Smoke,
     [switch]$SkipInference,
     [switch]$Demo,
+    [switch]$NoBrowser,
     [int]$DemoScenes = 2,
     [int]$DemoTurns = 6,
     [int]$TimeoutSeconds = 600
@@ -73,17 +75,22 @@ function Test-DockerEngine {
 # Docker Desktop이 꺼져 있으면 켠다. 비정상 종료(전원·강제 종료) 뒤에는 %LOCALAPPDATA%\Docker\run에
 # 소켓 파일(sailor-ingest.sock 등)이 남아 다음 기동이 "rename ... The file cannot be accessed by the system"으로
 # 죽는다(2026-12 확인). Docker Desktop이 돌고 있지 않을 때만 그 파일들을 지우고 띄운다.
-function Start-DockerEngine {
-    if (Test-DockerEngine) { return $true }
+# 기다리지 않고 켜기만 한다 — Docker가 뜨는 동안 DB가 필요 없는 서비스를 먼저 띄우기 위해서다(이슈 #11).
+function Request-DockerEngine {
+    if (Test-DockerEngine) { return }
     $desktopExe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
-    if (-not (Test-Path $desktopExe)) { return $false }
+    if (-not (Test-Path $desktopExe)) { return }
     if (-not (Get-Process 'Docker Desktop' -ErrorAction SilentlyContinue)) {
         $runDir = Join-Path $env:LOCALAPPDATA 'Docker\run'
         Get-ChildItem -Force $runDir -Include '*.sock', '*.sock.stale' -Recurse -ErrorAction SilentlyContinue |
-            ForEach-Object { Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue; Write-Host "  남은 소켓 파일 정리: $($_.Name)" }
-        Write-Host "  Docker Desktop을 켠다(최대 3분 기다린다)"
+            ForEach-Object { Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue; Write-Output "  남은 소켓 파일 정리: $($_.Name)" }
+        Write-Output "  Docker Desktop을 켠다 — 뜨는 동안 다른 서비스를 먼저 띄운다"
         Start-Process $desktopExe
     }
+}
+
+# Docker 엔진이 응답할 때까지 최대 3분 기다린다.
+function Wait-DockerEngine {
     $deadline = (Get-Date).AddMinutes(3)
     while ((Get-Date) -lt $deadline) {
         if (Test-DockerEngine) { return $true }
@@ -92,8 +99,27 @@ function Start-DockerEngine {
     return $false
 }
 
-Write-Output "=== 1. MySQL ==="
-if (-not (Start-DockerEngine)) { Write-Error "Docker 엔진이 뜨지 않았다. Docker Desktop을 직접 켜고 오류 창이 있으면 내용을 확인한 뒤 다시 실행해라."; exit 1 }
+# 기동 순서(이슈 #11): 가장 오래 걸리는 음성 서비스(모델 로딩 약 40초)를 맨 먼저 띄우고, Docker는 켜기만 해 둔 채
+# DB가 필요 없는 추론 · 프론트를 띄운 뒤에 Docker를 기다려 MySQL → 백엔드 순으로 띄운다.
+# 예전에는 Docker가 뜰 때까지 모두 기다려서 Docker가 꺼진 PC에서 그 시간만큼 통째로 늦어졌다.
+Write-Output "=== 1. 음성 서비스 (8000) ==="
+if (Test-Http 'http://127.0.0.1:8000/health') { Write-Output "  이미 떠 있다" }
+else { Start-Window '진상멈춰 음성 8000' $voiceRoot "`$env:HF_HUB_OFFLINE='1'; & .\.venv\Scripts\python.exe -m app.main" }
+
+Write-Output "=== 2. Docker ==="
+Request-DockerEngine
+
+Write-Output "=== 3. 추론 서비스 (8081) ==="
+if ($SkipInference) { Write-Output "  건너뜀(-SkipInference)" }
+elseif (Test-Http 'http://127.0.0.1:8081/health') { Write-Output "  이미 떠 있다" }
+else { Start-Window '진상멈춰 추론 8081' $voiceRoot '& .\scripts\run-inference-service.ps1' }
+
+Write-Output "=== 4. 프론트 (5173) ==="
+if (Test-Port 5173) { Write-Output "  이미 떠 있다" }
+else { Start-Window '진상멈춰 프론트 5173' $frontendRoot "`$env:VITE_USE_MOCK_API='false'; npm run dev -- --port 5173 --strictPort" }
+
+Write-Output "=== 5. MySQL ==="
+if (-not (Wait-DockerEngine)) { Write-Error "Docker 엔진이 뜨지 않았다. Docker Desktop을 직접 켜고 오류 창이 있으면 내용을 확인한 뒤 다시 실행해라."; exit 1 }
 $composeArgs = @('compose', '-f', (Join-Path $backendRoot 'compose.yaml'))
 $dbPort = 3306
 $running = (docker ps --filter 'name=jinsangstop-mysql' --format '{{.Ports}}')
@@ -111,16 +137,7 @@ if ($running -match '0\.0\.0\.0:(\d+)') {
 }
 $dbUrl = "jdbc:mysql://127.0.0.1:$dbPort/jinsangstop?serverTimezone=Asia/Seoul&characterEncoding=UTF-8"
 
-Write-Output "=== 2. 추론 서비스 (8081) ==="
-if ($SkipInference) { Write-Output "  건너뜀(-SkipInference)" }
-elseif (Test-Http 'http://127.0.0.1:8081/health') { Write-Output "  이미 떠 있다" }
-else { Start-Window '진상멈춰 추론 8081' $voiceRoot '& .\scripts\run-inference-service.ps1' }
-
-Write-Output "=== 3. 음성 서비스 (8000) ==="
-if (Test-Http 'http://127.0.0.1:8000/health') { Write-Output "  이미 떠 있다" }
-else { Start-Window '진상멈춰 음성 8000' $voiceRoot "`$env:HF_HUB_OFFLINE='1'; & .\.venv\Scripts\python.exe -m app.main" }
-
-Write-Output "=== 4. 백엔드 (8080) ==="
+Write-Output "=== 6. 백엔드 (8080) ==="
 if (Test-Port 8080) { Write-Output "  이미 떠 있다" }
 else {
     $backendEnv = "`$env:DB_URL='$dbUrl'; "
@@ -139,10 +156,6 @@ else {
     Start-Window '진상멈춰 백엔드 8080' $backendRoot "$backendEnv.\gradlew.bat bootRun"
 }
 
-Write-Output "=== 5. 프론트 (5173) ==="
-if (Test-Port 5173) { Write-Output "  이미 떠 있다" }
-else { Start-Window '진상멈춰 프론트 5173' $frontendRoot "`$env:VITE_USE_MOCK_API='false'; npm run dev -- --port 5173 --strictPort" }
-
 Write-Output ""
 Write-Output "=== 헬스 체크 대기 (최대 ${TimeoutSeconds}초 — 모델 로딩이 오래 걸린다) ==="
 $checks = [ordered]@{
@@ -151,13 +164,23 @@ $checks = [ordered]@{
     '프론트'     = 'http://localhost:5173/login'
 }
 if (-not $SkipInference) { $checks.Insert(0, '추론 서비스', 'http://127.0.0.1:8081/health') }
-$deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+$started = Get-Date
+$deadline = $started.AddSeconds($TimeoutSeconds)
+$lastNotice = $started
 $pending = [System.Collections.ArrayList]@($checks.Keys)
 while ($pending.Count -gt 0 -and (Get-Date) -lt $deadline) {
     foreach ($name in @($pending)) {
         if (Test-Http $checks[$name]) { Write-Output "  ✔ $name"; $pending.Remove($name) }
     }
-    if ($pending.Count -gt 0) { Start-Sleep -Seconds 3 }
+    if ($pending.Count -gt 0) {
+        # 멈춘 것처럼 보이지 않도록 15초마다 무엇을 기다리는지 찍는다.
+        if (((Get-Date) - $lastNotice).TotalSeconds -ge 15) {
+            $waited = [int]((Get-Date) - $started).TotalSeconds
+            Write-Output ("  … ${waited}초째 기다리는 중: " + ($pending -join ', '))
+            $lastNotice = Get-Date
+        }
+        Start-Sleep -Seconds 2
+    }
 }
 if ($pending.Count -gt 0) {
     Write-Error ("시간 안에 뜨지 않았다: " + ($pending -join ', ') + " — 해당 창의 로그를 봐라.")
@@ -166,8 +189,27 @@ if ($pending.Count -gt 0) {
 
 Write-Output ""
 Write-Output "모두 떴다 → http://localhost:5173"
+
+# -Smoke는 통합 점검이자 예열이다. 기동 직후 첫 턴은 추론 모델이 아직 메모리에 다 올라오지 않아 매우 느리다
+# (RAM 32GB PC 실측 2026-12-17: 기동 직후 첫 턴 47.5초 → 같은 세션 다음 턴들 7.5~9.0초). 점검이 훈련을 한 판 끝까지 돌려
+# 모델을 데워 두므로, 시연은 그 뒤에 시작한다(start-demo.cmd가 -Smoke를 붙이는 이유).
 if ($Smoke) {
     Write-Output ""
+    Write-Output "=== 통합 점검 · 예열 (훈련 한 판을 끝까지 돌린다) ==="
     & (Join-Path $voiceRoot '.venv\Scripts\python.exe') (Join-Path $PSScriptRoot 'integration_smoke.py')
-    exit $LASTEXITCODE
+    $smokeExit = $LASTEXITCODE
+    if ($smokeExit -ne 0) {
+        Write-Output ""
+        Write-Output "✘ 통합 점검이 실패해 브라우저를 열지 않았다 — 위 메시지와 각 서비스 창의 로그를 본다."
+        exit $smokeExit
+    }
 }
+
+# 다 뜨기 전에 브라우저를 열어 "안 열린다"로 헷갈리지 않도록, 준비(와 예열)가 끝난 뒤 기본 브라우저로 직접 연다(이슈 #11).
+# 쿠키·CORS 기준 주소가 localhost라서 127.0.0.1이 아니라 localhost로 연다.
+if (-not $NoBrowser) {
+    Write-Output ""
+    Write-Output "시연 준비 끝 — 브라우저를 연다(끄려면 -NoBrowser)"
+    Start-Process 'http://localhost:5173/login'
+}
+if ($Smoke) { exit 0 }

@@ -24,7 +24,7 @@
 git clone https://github.com/jinsang-stop/jinsang-stop-voice.git
 cd jinsang-stop-voice
 .\setup.cmd        # 처음 한 번(더블클릭해도 된다) — 의존성 · llama.cpp · 모델 약 22GB를 받는다
-.\start-demo.cmd   # 다섯 개를 띄운다(시연 모드) → http://localhost:5173, 계정 demo / demo-pass-1234
+.\start-demo.cmd   # 다섯 개를 띄우고 다 뜨면 브라우저를 연다(시연 모드) — 계정 demo / demo-pass-1234
 ```
 
 | 필요한 것 | 기준 |
@@ -336,9 +336,14 @@ powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1 -Demo     # 시�
 .venv\Scripts\python.exe scripts\integration_smoke.py --card 2           # 이미 떠 있으면 점검만
 ```
 
-- `start-all.ps1` — Docker의 MySQL을 띄우고(3306을 다른 DB가 쓰면 `compose.mysql-3307.yaml`로 3307에 열고
-  백엔드 `DB_URL`도 맞춘다), 나머지 넷을 창으로 띄운 뒤 헬스 체크가 다 통과할 때까지 기다린다.
-  이미 떠 있는 것은 건너뛴다.
+- `start-all.ps1` — 다섯 개를 각자 창으로 띄우고 헬스 체크가 다 통과하면 **브라우저를 `http://localhost:5173`으로 직접 연다**
+  (`-NoBrowser`로 끈다. `-Smoke`일 때는 열지 않는다). 이미 떠 있는 것은 건너뛰고, 기다리는 동안 15초마다 무엇을 기다리는지 찍는다.
+  - 순서: 음성 서비스(가장 오래 걸림) → Docker 켜기(기다리지 않음) → 추론 → 프론트 → Docker 대기 → MySQL → 백엔드.
+    DB가 필요 없는 셋을 Docker가 뜨는 동안 함께 올린다. 3306을 다른 DB가 쓰면 `compose.mysql-3307.yaml`로 3307에 열고
+    백엔드 `DB_URL`도 맞춘다.
+  - 실측(RTX 5060 8GB · RAM 32GB, Docker가 꺼진 상태에서 "모두 떴다"까지): 순서를 바꾸기 전 57.4초 → 바꾼 뒤 53.1초.
+    Docker 기동이 13~31초로 들쭉날쭉하고, 음성 서비스가 혼자면 21초인데 Docker·추론과 함께 뜨면 50초 안팎까지 늘어 이 PC에서는
+    차이가 작았다. Docker가 이미 떠 있으면 39초. 발표 직전이 아니라 **미리 띄워 두는 것**이 가장 확실하다.
   - Docker 엔진이 꺼져 있으면 Docker Desktop을 켠다. 비정상 종료 뒤 `%LOCALAPPDATA%\Docker\run`에 남은
     소켓 파일(`sailor-ingest.sock` 등) 때문에 Docker Desktop이 "rename ... The file cannot be accessed by the system"
     오류 창을 띄우며 죽는 일이 있어, Docker Desktop이 돌고 있지 않을 때만 그 파일들을 지우고 띄운다.
@@ -360,7 +365,10 @@ powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1 -Demo     # 시�
   엉뚱한 판정이 나온다 — 말할 때만 「말하기 시작」을 누르고, 스피커와 마이크를 떨어뜨린다.
   시작 전에 훈련 화면의 「마이크 테스트」로 입력 장치와 레벨을 확인한다.
 - **스피커**: 손님 목소리는 노트북 출력으로 나온다. 윈도 기본 출력 장치를 강당 스피커(HDMI·3.5mm)로 바꿔 둔다.
-- 첫 훈련 첫 턴은 모델 예열로 조금 느리다 — 발표 전에 한 판 돌려 데워 둔다.
+- **발표 10분 전에 `start-demo.cmd`로 미리 띄워 둔다.** 다섯 개가 뜨는 데 40~60초가 걸리고, 다 뜨면 브라우저가 저절로 열린다.
+  기동 직후 첫 턴은 추론 모델이 덜 데워져 느리다(RAM 32GB PC 실측: 첫 턴 47.5초, 다음 턴부터 7.5~9.0초) — 발표 전에 한 판 돌려 둔다.
+  미리 점검까지 하려면 `.\start-demo.cmd -Smoke`(훈련 한 판을 자동으로 끝까지 돌린 뒤 브라우저를 연다).
+  Docker Desktop 설정 → General의 "Start Docker Desktop when you sign in to your computer"를 켜 두면 Docker를 기다리는 시간이 없어진다.
 - 동시에 1세션만 된다. 발표 중 다른 탭에서 훈련을 열지 않는다.
 
 ## 테스트
