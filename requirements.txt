@@ -32,6 +32,9 @@ librosa==1.0.0
 numba==0.67.0
 llvmlite==0.49.0
 soundfile==0.14.0
+# 합성 뒤 음높이·높낮이 곡선·음색 변환(WORLD 보코더). 위상 보코더(librosa)는 크게 내리면 금속성 소리가 나서 바꿨다.
+# Python 3.13 윈도 휠이 있는 것을 확인했다.
+pyworld==0.3.5
 transformers==5.17.0
 txtsplit==1.0.0
 cached_path==1.8.10
