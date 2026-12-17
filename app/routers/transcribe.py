@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
@@ -22,6 +22,9 @@ from app.stt import AudioDecodeError, Transcriber, TranscriptionFailedError
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["stt"])
+
+#: 전사 힌트 낱말 최대 길이(자). faster-whisper는 힌트를 디코더 앞 토큰으로 넣으므로 짧게 묶는다.
+MAX_HOTWORDS_CHARS = 200
 
 
 def _error(status_code: int, error_code: str, message: str) -> JSONResponse:
@@ -40,14 +43,18 @@ def _error(status_code: int, error_code: str, message: str) -> JSONResponse:
         " 서비스가 형식을 직접 파싱하지 않고 PyAV가 판별하므로 webm/ogg/wav/mp3 모두 받는다.\n\n"
         "**말소리가 없으면 오류가 아니라 빈 문자열(`text: \"\"`)을 돌려준다.** 이 서비스는 변환만 하고"
         " 판단하지 않는다 — 빈 전사에 `발화 턴`을 소모하지 않는 처리는 백엔드 몫이다(슬라이스 #4).\n\n"
-        "받은 오디오는 메모리에서만 다루고 디스크에 쓰지 않는다(ADR-0006)."
+        "받은 오디오는 메모리에서만 다루고 디스크에 쓰지 않는다(ADR-0006).\n\n"
+        "쿼리 `hotwords`로 시나리오에 나오는 낱말(예: `영수증 환불 결제`)을 주면 전사기가 그 낱말 쪽으로"
+        " 알아듣는다. 오디오가 본문을 다 차지하므로 힌트는 쿼리로 받는다."
     ),
     response_model=TranscriptionResponse,
     response_description="전사된 텍스트와 소요 시간",
     responses={
         status.HTTP_400_BAD_REQUEST: {
             "model": ErrorResponse,
-            "description": "본문이 비어 있다",
+            "description": (
+                "본문이 비어 있다(`EMPTY_REQUEST_BODY`), 또는 `hotwords`가 상한 길이를 넘었다(`INVALID_HOTWORDS`)"
+            ),
         },
         status.HTTP_413_CONTENT_TOO_LARGE: {
             "model": ErrorResponse,
@@ -79,6 +86,15 @@ def _error(status_code: int, error_code: str, message: str) -> JSONResponse:
 )
 async def transcribe(
     request: Request,
+    hotwords: str | None = Query(
+        default=None,
+        description=(
+            "전사 힌트 낱말 — 공백으로 구분한다. 시나리오에 자주 나오는 낱말을 주면"
+            " '환불'을 '한불'로 적는 것 같은 오인식이 줄어든다."
+            f" {MAX_HOTWORDS_CHARS}자를 넘으면 400 `INVALID_HOTWORDS`다. 생략하면 힌트 없이 전사한다."
+        ),
+        examples=["영수증 환불 결제 내역 고객센터"],
+    ),
     settings: Settings = Depends(get_settings),
     transcriber: Transcriber = Depends(get_transcriber),
 ):
@@ -120,6 +136,15 @@ async def transcribe(
             )
         조각들.append(조각)
 
+    힌트 = (hotwords or "").strip() or None
+    if 힌트 is not None and len(힌트) > MAX_HOTWORDS_CHARS:
+        # 힌트는 디코더 앞에 붙는 토큰이라 길면 전사 품질과 속도를 해친다. 보낸 쪽 실수로 본다.
+        return _error(
+            status.HTTP_400_BAD_REQUEST,
+            "INVALID_HOTWORDS",
+            f"hotwords가 {len(힌트)}자로 상한 {MAX_HOTWORDS_CHARS}자를 넘었다.",
+        )
+
     audio_bytes = b"".join(조각들)
     조각들.clear()
 
@@ -133,7 +158,7 @@ async def transcribe(
     try:
         # 전사는 CPU/GPU를 오래 붙잡으므로 이벤트 루프를 막지 않도록 스레드로 넘긴다.
         # 그래야 전사 중에도 /health가 응답한다.
-        result = await run_in_threadpool(transcriber.transcribe, audio_bytes)
+        result = await run_in_threadpool(transcriber.transcribe, audio_bytes, 힌트)
     except AudioDecodeError as exc:
         logger.warning("오디오 디코딩 실패 — %s", exc)
         return _error(

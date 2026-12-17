@@ -30,9 +30,12 @@ class StubTranscriber:
         self._raises = raises
         self._text = text
         self.received: bytes | None = None
+        # 라우터가 넘긴 전사 힌트 — 넘기지 않았으면 None
+        self.received_hotwords: str | None = None
 
-    def transcribe(self, audio_bytes: bytes) -> TranscriptionResult:
+    def transcribe(self, audio_bytes: bytes, hotwords: str | None = None) -> TranscriptionResult:
         self.received = audio_bytes
+        self.received_hotwords = hotwords
         if self._raises is not None:
             raise self._raises
         return TranscriptionResult(
