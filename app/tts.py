@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 import threading
 import time
 import wave
@@ -58,70 +59,190 @@ MAX_FORMANT_SHIFT = 1.25
 #: 음량을 키운 뒤 넘지 않게 맞추는 최대 진폭
 PEAK_LIMIT = 0.97
 
-#: 포먼트 이동용 STFT 설정 — 44.1kHz에서 창 46ms·홉 5.8ms
-_N_FFT = 2048
-_HOP = 256
-#: 스펙트럼 포락선을 얻을 때 남기는 쿼프런시 상한(초). 하모닉스 결(기본 주기, 높은 목소리 450Hz → 2.2ms)은
-#: 버리고 성도(포먼트) 모양만 남기는 경계다. 샘플 수로 고정하면 샘플레이트에 따라 해상도가 달라진다 —
-#: 예전엔 40샘플(44.1kHz에서 0.9ms ≈ 1.1kHz 해상도)이라 포먼트가 뭉개져 낮추는 쪽 이동이 거의 먹지 않았다.
-_ENVELOPE_QUEFRENCY_S = 0.0022
-#: 포락선을 맞출 때 한 빈을 키울 수 있는 최대 배율(+9dB)
-_MAX_ENVELOPE_GAIN = 10 ** (9 / 20)
+#: WORLD 분석 프레임 간격(ms). 5ms가 WORLD 기본값이며 높낮이 곡선을 매끄럽게 따라간다.
+_FRAME_PERIOD_MS = 5.0
+#: 이보다 짧은 파형은 분석하지 않고 그대로 둔다(프레임이 몇 개 안 나와 오히려 망가진다)
+_MIN_WORLD_SECONDS = 0.05
+#: 사람 말소리의 기본 주파수 탐색 범위(Hz) — 낮은 남성 목소리부터 높은 여성 목소리까지
+_F0_FLOOR = 60.0
+_F0_CEIL = 700.0
+
+#: 문장 끝 처리 — 끝에서 이만큼(초)의 유성음 구간에 높낮이 변화를 준다
+_ENDING_SECONDS = 0.22
+#: 의문문 끝 올림(반음)
+_QUESTION_RISE = 2.5
+#: 평서문 끝 내림의 최대치(반음). 차분할수록(억양 폭이 작을수록) 더 내린다.
+_STATEMENT_FALL = 2.0
+
+#: 문장 끝 종류
+ENDING_STATEMENT = "statement"
+ENDING_QUESTION = "question"
+ENDING_EXCLAIM = "exclaim"
+ENDING_TRAIL = "trail"
 
 
-def _spectral_envelope(크기: np.ndarray, sample_rate: int) -> np.ndarray:
-    """프레임별 스펙트럼 포락선 — 켑스트럼을 낮은 차수만 남겨 부드럽게 만든다."""
-    로그 = np.log(np.maximum(크기, 1e-8))
-    켑스트럼 = np.fft.irfft(로그, axis=0)
-    차수 = max(8, int(sample_rate * _ENVELOPE_QUEFRENCY_S))
-    켑스트럼[차수 : 켑스트럼.shape[0] - 차수 + 1] = 0.0
-    return np.exp(np.fft.rfft(켑스트럼, axis=0).real[: 크기.shape[0]])
+def f0_range_scale(intonation: float) -> float:
+    """억양 폭(0~1) → 높낮이 곡선을 평균 둘레로 넓히거나 좁히는 배율.
+
+    0.5면 1.0(원래 곡선 그대로), 1.0이면 1.3배로 출렁이고, 0이면 0.7배로 평탄해진다.
+    MeloTTS 잡음값(`prosody_params`)은 곡선을 '흔드는' 것이고, 이 배율은 이미 나온 곡선의 폭을 '키우는' 것이다.
+    """
+    i = min(max(float(intonation), 0.0), 1.0)
+    return 0.7 + 0.6 * i
+
+
+def ending_of(sentence: str) -> str:
+    """문장 끝 부호로 끝맺음 종류를 정한다."""
+    끝 = sentence.rstrip()
+    if 끝.endswith(("...", "…")):
+        return ENDING_TRAIL
+    if 끝.endswith("?"):
+        return ENDING_QUESTION
+    if 끝.endswith("!"):
+        return ENDING_EXCLAIM
+    return ENDING_STATEMENT
+
+
+def _ending_semitones(ending: str | None, intonation: float) -> float:
+    """문장 끝에서 도달할 높낮이 변화(반음)."""
+    if ending == ENDING_QUESTION:
+        return _QUESTION_RISE
+    if ending == ENDING_STATEMENT:
+        # 차분할수록 끝을 내려 말을 맺는다. 격앙될수록 끝이 덜 떨어진다.
+        i = min(max(float(intonation), 0.0), 1.0)
+        return -_STATEMENT_FALL * (1.0 - i)
+    # 느낌표·말줄임은 MeloTTS가 만든 끝을 그대로 둔다
+    return 0.0
+
+
+def _shape_f0(
+    f0: np.ndarray,
+    pitch_semitones: float,
+    range_scale: float,
+    ending_semitones: float,
+) -> np.ndarray:
+    """유성음 프레임의 기본 주파수 곡선을 고친다. 무성음(0)은 건드리지 않는다.
+
+    1. 로그 주파수 평균 둘레로 폭을 넓히거나 좁힌다 — 억양의 출렁임
+    2. 전체를 반음만큼 옮긴다 — 캐릭터·감정의 기본 높이
+    3. 마지막 유성음 구간 끝을 서서히 올리거나 내린다 — 문장 끝맺음
+    """
+    결과 = f0.copy()
+    유성 = f0 > 0
+    if not np.any(유성):
+        return 결과
+    로그 = np.log2(f0[유성])
+    평균 = float(np.mean(로그))
+    로그 = 평균 + (로그 - 평균) * range_scale + pitch_semitones / 12.0
+    결과[유성] = 2.0**로그
+
+    if ending_semitones:
+        끝프레임수 = max(1, int(_ENDING_SECONDS * 1000 / _FRAME_PERIOD_MS))
+        유성위치 = np.flatnonzero(유성)
+        대상 = 유성위치[-끝프레임수:]
+        # 0에서 시작해 마지막 프레임에서 목표치에 닿는 완만한 곡선(제곱) — 갑자기 꺾이지 않게
+        진행 = np.linspace(0.0, 1.0, len(대상)) ** 2
+        결과[대상] = 결과[대상] * 2.0 ** (ending_semitones * 진행 / 12.0)
+    return 결과
 
 
 def _warp_envelope(포락선: np.ndarray, ratio: float) -> np.ndarray:
-    """새 포락선(f) = 포락선(f / ratio) — 주파수 축으로 늘이거나 줄인다. 빈 사이는 선형 보간한다."""
-    빈수 = 포락선.shape[0]
+    """새 포락선(f) = 포락선(f / ratio) — 주파수 축으로 늘이거나 줄인다. 빈 사이는 선형 보간한다.
+
+    포락선은 (프레임, 주파수 빈) 모양이다. ratio < 1이면 포먼트가 내려가 굵고 큰 체구로,
+    ratio > 1이면 올라가 가늘고 작은 체구로 들린다.
+    """
+    빈수 = 포락선.shape[1]
     원래위치 = np.arange(빈수, dtype=np.float64) / ratio
     아래 = np.clip(np.floor(원래위치).astype(int), 0, 빈수 - 1)
     위 = np.clip(아래 + 1, 0, 빈수 - 1)
-    비율 = (원래위치 - np.floor(원래위치))[:, None]
-    새포락선 = 포락선[아래] * (1 - 비율) + 포락선[위] * 비율
-    # 원래 범위를 벗어난 고역은 끝값으로 채우지 않고 줄인다(쇳소리 방지)
-    새포락선[원래위치 > 빈수 - 1] *= 0.1
-    return 새포락선
+    비율 = 원래위치 - np.floor(원래위치)
+    새포락선 = 포락선[:, 아래] * (1 - 비율) + 포락선[:, 위] * 비율
+    # 원래 범위를 벗어난 고역은 끝값으로 채우지 않고 크게 줄인다(쇳소리 방지)
+    새포락선[:, 원래위치 > 빈수 - 1] *= 0.01
+    return np.ascontiguousarray(새포락선)
 
 
-def _impose_envelope(파형: np.ndarray, 목표포락선: np.ndarray, sample_rate: int) -> np.ndarray:
-    """파형의 미세 구조(성대 진동·음높이)는 두고 스펙트럼 포락선만 목표로 바꾼다. 위상은 파형 것을 쓴다."""
-    import librosa
+def reshape_voice(
+    파형: np.ndarray,
+    sample_rate: int,
+    pitch_semitones: float = 0.0,
+    formant_shift: float | None = None,
+    intonation: float | None = None,
+    ending: str | None = None,
+) -> np.ndarray:
+    """WORLD 보코더로 음높이·높낮이 곡선·음색을 바꾼다. 길이는 그대로다.
 
-    스펙트럼 = librosa.stft(파형, n_fft=_N_FFT, hop_length=_HOP)
-    크기 = np.abs(스펙트럼)
-    # 빈마다 목표 포락선 / 지금 포락선만큼 키우거나 줄인다. 음높이를 내리면 맨 위 대역이 거의 비는데,
-    # 거기를 그대로 맞추면 빈 대역의 잡음을 키워 쇳소리가 난다 — 그래서 키우는 쪽은 최대 +9dB로 묶는다.
-    프레임 = min(크기.shape[1], 목표포락선.shape[1])
-    이득 = 목표포락선[:, :프레임] / np.maximum(_spectral_envelope(크기, sample_rate)[:, :프레임], 1e-8)
-    새크기 = 크기.copy()
-    새크기[:, :프레임] = 크기[:, :프레임] * np.minimum(이득, _MAX_ENVELOPE_GAIN)
-    결과 = librosa.istft(새크기 * np.exp(1j * np.angle(스펙트럼)), hop_length=_HOP, length=len(파형))
+    파형을 기본 주파수(F0) · 스펙트럼 포락선(성도 모양) · 비주기성(숨소리)으로 나눈 뒤 각각 고쳐 다시 합친다.
+    예전 위상 보코더는 음높이를 옮기면 포락선까지 끌려가 크게 내릴수록 금속성 '늘어진 테이프' 소리가 났다.
+    WORLD는 셋을 따로 다루므로 남성 목소리처럼 크게 내려도 성대 진동만 바뀌고 성도는 원하는 만큼만 움직인다.
+
+    - `formant_shift`: 원래 목소리 기준 음색 비율. 주지 않으면 이전 동작처럼 음높이를 따라간다.
+    - `intonation`: 억양 폭(0~1). 주면 높낮이 곡선의 출렁임 폭에 반영한다. 0.5는 그대로다.
+    - `ending`: 문장 끝맺음(`ending_of`). 주면 마지막 유성음 구간 끝을 올리거나 내린다.
+
+    아무것도 바꾸지 않으면 분석 없이 원래 파형을 그대로 돌려준다.
+    """
+    배열 = np.asarray(파형, dtype=np.float32)
+    범위배율 = f0_range_scale(intonation) if intonation is not None else 1.0
+    끝변화 = _ending_semitones(ending, intonation if intonation is not None else 0.5)
+    음색비율 = (
+        float(formant_shift) if formant_shift is not None else float(2.0 ** (pitch_semitones / 12.0))
+    )
+    할일없음 = (
+        not pitch_semitones
+        and abs(범위배율 - 1.0) < 1e-6
+        and not 끝변화
+        and abs(음색비율 - 1.0) < 1e-6
+    )
+    if 할일없음 or 배열.size < int(sample_rate * _MIN_WORLD_SECONDS):
+        return 배열
+
+    import pyworld
+
+    x = 배열.astype(np.float64)
+    # dio로 거칠게 잡고 stonemask로 다듬는다. harvest보다 몇 배 빨라 턴 지연을 덜 늘린다.
+    f0, 시각 = pyworld.dio(
+        x, sample_rate, f0_floor=_F0_FLOOR, f0_ceil=_F0_CEIL, frame_period=_FRAME_PERIOD_MS
+    )
+    f0 = pyworld.stonemask(x, f0, 시각, sample_rate)
+    # 포락선과 비주기성의 FFT 크기가 같아야 다시 합칠 수 있다. 낮은 남성 목소리(60Hz)까지 담는 크기로 맞춘다.
+    fft_size = pyworld.get_cheaptrick_fft_size(sample_rate, _F0_FLOOR)
+    포락선 = pyworld.cheaptrick(x, f0, 시각, sample_rate, fft_size=fft_size)
+    비주기성 = pyworld.d4c(x, f0, 시각, sample_rate, fft_size=fft_size)
+
+    새f0 = _shape_f0(f0, float(pitch_semitones), 범위배율, 끝변화)
+    if abs(음색비율 - 1.0) >= 1e-6:
+        포락선 = _warp_envelope(포락선, 음색비율)
+
+    결과 = pyworld.synthesize(새f0, 포락선, 비주기성, sample_rate, frame_period=_FRAME_PERIOD_MS)
+    # WORLD 출력은 프레임 단위라 길이가 몇 샘플 어긋난다. 원래 길이에 맞춰 자르거나 채운다.
+    if len(결과) >= len(배열):
+        결과 = 결과[: len(배열)]
+    else:
+        결과 = np.pad(결과, (0, len(배열) - len(결과)))
     return 결과.astype(np.float32)
-
-
-def _envelope_of(파형: np.ndarray, sample_rate: int) -> np.ndarray:
-    import librosa
-
-    return _spectral_envelope(np.abs(librosa.stft(파형, n_fft=_N_FFT, hop_length=_HOP)), sample_rate)
 
 
 def shift_formants(파형: np.ndarray, ratio: float, sample_rate: int = 44100) -> np.ndarray:
     """음높이는 그대로 두고 포먼트(음색)만 ratio배로 옮긴다.
 
-    프레임마다 크기 스펙트럼을 포락선(성도)과 미세 구조(성대 진동)로 나누고, 포락선만 주파수 축으로
-    늘이거나 줄인 뒤 다시 곱한다. 같은 화자 하나로 체구·나이가 다른 사람처럼 들리게 하는 데 쓴다.
+    같은 화자 하나로 체구·나이가 다른 사람처럼 들리게 하는 데 쓴다.
     """
-    if abs(ratio - 1.0) < 1e-3 or 파형.size < _N_FFT:
-        return 파형
-    return _impose_envelope(파형, _warp_envelope(_envelope_of(파형, sample_rate), ratio), sample_rate)
+    if abs(ratio - 1.0) < 1e-3:
+        return np.asarray(파형, dtype=np.float32)
+    return reshape_voice(파형, sample_rate, 0.0, formant_shift=ratio)
+
+
+def apply_gain(파형: np.ndarray, gain_db: float) -> np.ndarray:
+    """음량을 조절하고, 키워도 잘리지 않도록 최대 진폭을 맞춘다."""
+    배열 = np.asarray(파형, dtype=np.float32)
+    if gain_db:
+        배열 = 배열 * float(10 ** (gain_db / 20))
+    peak = float(np.max(np.abs(배열))) if 배열.size else 0.0
+    if peak > PEAK_LIMIT:
+        배열 = 배열 * (PEAK_LIMIT / peak)
+    return 배열.astype(np.float32)
 
 
 def apply_style(
@@ -130,33 +251,50 @@ def apply_style(
     pitch_semitones: float,
     gain_db: float,
     formant_shift: float | None = None,
+    intonation: float | None = None,
+    ending: str | None = None,
 ) -> np.ndarray:
-    """합성한 파형에 음높이·음색·음량을 입힌다 — 캐릭터 목소리와 감정 표현.
+    """합성한 파형에 음높이·높낮이 곡선·음색·음량을 입힌다 — 캐릭터 목소리와 감정 표현.
 
     MeloTTS 한국어 모델은 화자가 하나뿐이고 감정 조절값이 없으므로 합성 뒤에 바꾼다.
-    음높이는 길이를 유지한 채 옮긴다(위상 보코더). 위상 보코더는 포먼트까지 같이 옮기므로,
-    `formant_shift`를 주면 **원래 목소리의 포락선**을 그 비율로 늘이거나 줄여 음높이를 옮긴 파형에 다시 입힌다.
-    음높이 이동이 남긴 포먼트 변화를 되돌리는 계산을 따로 하지 않아 오차가 쌓이지 않는다
-    (음높이만 낮춘 '늘어진 테이프' 소리 대신 실제로 체구가 큰 사람 소리가 난다).
-    주지 않으면 포먼트는 음높이를 따라간다(이전 동작).
-    음량을 키워도 잘리지 않도록 최대 진폭을 맞춘다.
+    음높이·곡선·음색은 `reshape_voice`(WORLD), 음량은 `apply_gain`이 맡는다.
     """
-    배열 = np.asarray(파형, dtype=np.float32)
-    목표포락선 = None
-    if formant_shift is not None and 배열.size >= _N_FFT:
-        목표포락선 = _warp_envelope(_envelope_of(배열, sample_rate), float(formant_shift))
-    if pitch_semitones:
-        import librosa  # MeloTTS가 이미 끌고 오는 의존성이다
+    배열 = reshape_voice(파형, sample_rate, pitch_semitones, formant_shift, intonation, ending)
+    return apply_gain(배열, gain_db)
 
-        배열 = librosa.effects.pitch_shift(배열, sr=sample_rate, n_steps=float(pitch_semitones))
-    if 목표포락선 is not None:
-        배열 = _impose_envelope(배열, 목표포락선, sample_rate)
-    if gain_db:
-        배열 = 배열 * float(10 ** (gain_db / 20))
-    peak = float(np.max(np.abs(배열))) if 배열.size else 0.0
-    if peak > PEAK_LIMIT:
-        배열 = 배열 * (PEAK_LIMIT / peak)
-    return 배열.astype(np.float32)
+
+#: 문장을 나누는 끝 부호 — 말줄임(… 또는 ...)·물음표·느낌표·마침표
+_SENTENCE_RE = re.compile(r"[^.?!…]+(?:\.{3}|…|[.?!])*")
+
+#: 문장 뒤 쉼(초, 말 빠르기 1.0 기준). MeloTTS는 문장 사이에 0.05초만 두어 숨 돌릴 틈 없이 몰아붙인다.
+_PAUSE_SECONDS = {
+    ENDING_STATEMENT: 0.30,
+    ENDING_EXCLAIM: 0.28,
+    ENDING_QUESTION: 0.35,
+    ENDING_TRAIL: 0.45,
+}
+
+
+def split_for_speech(text: str) -> list[str]:
+    """대사를 문장 단위로 나눈다. 쉼표는 나누지 않는다(MeloTTS가 쉼표 쉼을 스스로 만든다).
+
+    글자 없이 부호만 남은 조각은 앞 문장에 붙인다.
+    """
+    문장들: list[str] = []
+    for 조각 in _SENTENCE_RE.findall(text):
+        조각 = 조각.strip()
+        if not 조각:
+            continue
+        if 문장들 and not re.search(r"\w", 조각):
+            문장들[-1] += 조각
+            continue
+        문장들.append(조각)
+    return 문장들 or [text.strip()]
+
+
+def pause_seconds(ending: str, speed: float) -> float:
+    """문장 끝맺음과 말 빠르기에 따른 문장 뒤 쉼(초). 빠르게 몰아붙일수록 짧다."""
+    return _PAUSE_SECONDS.get(ending, 0.30) / max(speed, 0.1)
 
 
 #: 억양 폭 기본값 — MeloTTS 기본 잡음값(sdp 0.2·noise 0.6·noise_w 0.8)과 같아지는 값
@@ -258,33 +396,46 @@ class Synthesizer:
     ) -> SynthesisResult:
         """한국어 텍스트를 WAV 바이트로 합성한다.
 
-        억양 폭은 합성 중에(MeloTTS 잡음값), 음높이·음색·음량은 합성 뒤에 입힌다.
+        대사를 문장 단위로 나눠 하나씩 합성한다. 그래야 문장마다 끝맺음(의문문은 끝을 올리고
+        평서문은 내림)을 따로 주고, 문장 사이에 사람이 숨 돌리는 만큼의 쉼을 넣을 수 있다.
+        억양 폭은 합성 중에(MeloTTS 잡음값)와 합성 뒤에(높낮이 곡선 폭) 둘 다 쓰고,
+        음높이·음색은 문장마다, 음량은 이어 붙인 뒤 한 번에 입힌다(문장끼리 음량이 들쭉날쭉하지 않게).
         """
         if self._model is None:
             raise RuntimeError("모델이 아직 로딩되지 않았다")
 
         started = time.perf_counter()
-        with self._lock:
-            try:
-                파형 = self._model.tts_to_file(
-                    text,
-                    self._speaker_id,
-                    # 출력 경로를 주지 않으면 파일을 쓰지 않고 배열을 돌려준다(ADR-0006).
-                    output_path=None,
-                    speed=speed,
-                    quiet=True,
-                    **prosody_params(intonation),
-                )
-            except Exception as exc:  # noqa: BLE001 — 합성 실패를 호출자에게 코드로 전달한다
-                logger.exception("합성이 실패했다")
-                raise SynthesisFailedError(str(exc)) from exc
-
         sample_rate = self._sample_rate or 44100
-        try:
-            배열 = apply_style(np.asarray(파형), sample_rate, pitch_semitones, gain_db, formant_shift)
-        except Exception as exc:  # noqa: BLE001 — 효과 실패도 합성 실패로 전달한다
-            logger.exception("음높이·음색·음량 적용이 실패했다")
-            raise SynthesisFailedError(str(exc)) from exc
+        조각들: list[np.ndarray] = []
+        with self._lock:
+            for 문장 in split_for_speech(text):
+                try:
+                    파형 = self._model.tts_to_file(
+                        문장,
+                        self._speaker_id,
+                        # 출력 경로를 주지 않으면 파일을 쓰지 않고 배열을 돌려준다(ADR-0006).
+                        output_path=None,
+                        speed=speed,
+                        quiet=True,
+                        **prosody_params(intonation),
+                    )
+                except Exception as exc:  # noqa: BLE001 — 합성 실패를 호출자에게 코드로 전달한다
+                    logger.exception("합성이 실패했다")
+                    raise SynthesisFailedError(str(exc)) from exc
+
+                끝맺음 = ending_of(문장)
+                try:
+                    조각 = reshape_voice(
+                        np.asarray(파형), sample_rate, pitch_semitones, formant_shift, intonation, 끝맺음
+                    )
+                except Exception as exc:  # noqa: BLE001 — 효과 실패도 합성 실패로 전달한다
+                    logger.exception("음높이·음색 적용이 실패했다")
+                    raise SynthesisFailedError(str(exc)) from exc
+                조각들.append(조각)
+                조각들.append(np.zeros(int(sample_rate * pause_seconds(끝맺음, speed)), dtype=np.float32))
+
+        # 마지막 문장 뒤 쉼은 재생 끝을 늦출 뿐이므로 뺀다
+        배열 = apply_gain(np.concatenate(조각들[:-1]), gain_db)
         wav = _to_wav(배열, sample_rate)
 
         return SynthesisResult(
