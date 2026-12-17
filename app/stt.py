@@ -93,8 +93,10 @@ class Transcriber:
         )
         logger.info("모델 로딩 완료 — %.1f초", time.perf_counter() - started)
 
-    def transcribe(self, audio_bytes: bytes) -> TranscriptionResult:
+    def transcribe(self, audio_bytes: bytes, hotwords: str | None = None) -> TranscriptionResult:
         """오디오 바이트를 한국어 텍스트로 옮긴다.
+
+        `hotwords`(공백으로 구분한 낱말)를 주면 faster-whisper가 그 낱말 쪽으로 알아듣는다.
 
         말소리가 없으면 예외를 던지지 않고 빈 문자열을 돌려준다 — 이 서비스는
         변환만 하고 판단하지 않는다. 빈 전사를 어떻게 다룰지는 백엔드가 정한다.
@@ -114,6 +116,8 @@ class Transcriber:
                     beam_size=self._settings.stt_beam_size,
                     # 무음 구간을 걸러 헛된 문장이 만들어지는 것을 줄인다.
                     vad_filter=True,
+                    # 시나리오 낱말 힌트. None이면 힌트 없이 이전과 똑같이 전사한다.
+                    hotwords=hotwords,
                 )
                 # faster-whisper의 전사는 지연 평가라 여기서 실제로 돌아간다.
                 text = "".join(segment.text for segment in segments).strip()

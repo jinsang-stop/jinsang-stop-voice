@@ -224,3 +224,42 @@ def test_API_문서에_엔드포인트와_응답이_다_적혀_있다():
     헬스 = schema["paths"]["/health"]["get"]
     assert 헬스["summary"]
     assert {"200", "503"} <= set(헬스["responses"])
+
+
+def test_힌트_낱말을_주면_전사기에_그대로_넘긴다():
+    stub = StubTranscriber()
+    client = make_client(stub)
+    response = client.post(
+        "/transcribe", params={"hotwords": "  영수증 환불 결제  "}, content=b"\x00\x01"
+    )
+    assert response.status_code == 200
+    assert stub.received_hotwords == "영수증 환불 결제"
+
+
+def test_힌트를_안_주거나_비우면_힌트_없이_전사한다():
+    stub = StubTranscriber()
+    client = make_client(stub)
+    assert client.post("/transcribe", content=b"\x00\x01").status_code == 200
+    assert stub.received_hotwords is None
+    assert client.post("/transcribe", params={"hotwords": "  "}, content=b"\x00\x01").status_code == 200
+    assert stub.received_hotwords is None
+
+
+def test_힌트가_상한을_넘으면_400이다():
+    from app.routers.transcribe import MAX_HOTWORDS_CHARS
+
+    stub = StubTranscriber()
+    client = make_client(stub)
+    response = client.post(
+        "/transcribe", params={"hotwords": "가" * (MAX_HOTWORDS_CHARS + 1)}, content=b"\x00\x01"
+    )
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "INVALID_HOTWORDS"
+    assert stub.received is None
+
+
+def test_힌트_입력이_API_문서에_보인다():
+    client = make_client(StubTranscriber())
+    문서 = client.get("/openapi.json").json()
+    인자들 = 문서["paths"]["/transcribe"]["post"]["parameters"]
+    assert any(인자["name"] == "hotwords" and 인자["in"] == "query" for 인자 in 인자들)
